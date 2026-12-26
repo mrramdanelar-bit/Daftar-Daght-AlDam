@@ -10,6 +10,7 @@ import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
 import android.graphics.pdf.PdfDocument;
 import android.net.Uri;
 import android.os.Build;
@@ -34,23 +35,44 @@ import com.google.mlkit.vision.text.latin.TextRecognizerOptions;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.text.ParseException;
 import java.text.SimpleDateFormat;
 import java.util.*;
 import java.util.regex.*;
 
 public class MainActivity extends Activity {
     DB db;
-    GlassTheme theme;
+    LiquidGlassEngine engine;
     SharedPreferences prefs;
-    LinearLayout root;
+
+    LiquidGlassComponents.LiquidBackdropView backdrop;
     ScrollView scrollView;
+    LinearLayout root;
+    LiquidGlassComponents.LiquidGlassTabBar tabBar;
+
     boolean darkGlass = false;
+    boolean reducedEffects = false;
 
     int activeUserId = -1;
     String activeUserName = "";
 
+    static final int TAB_HOME = 0;
+    static final int TAB_HISTORY = 1;
+    static final int TAB_STATS = 2;
+    static final int TAB_SETTINGS = 3;
+    static final int SCREEN_ADD = 10;
+    static final int SCREEN_PDF = 11;
+
+    int currentScreen = TAB_HOME;
+    int lastMainTab = TAB_HOME;
+    int historyPeriodFilter = 0; // 0=الكل, 1=صباحًا, 2=مساءً, 3=وقت آخر
+    int statsRangeFilter = 0;    // 0=أسبوع, 1=شهر, 2=الكل
+
     static final String PREFS_NAME = "daftar_glass_prefs";
     static final String KEY_DARK_GLASS = "dark_glass_mode";
+    static final String KEY_REDUCED_FX = "reduced_glass_fx";
+    static final String KEY_LAST_USER_ID = "last_active_user_id";
+
     static final int PDF_REQUEST = 7412;
     static final int OCR_REQUEST = 7413;
     static final int CAMERA_PERMISSION_REQUEST = 7414;
@@ -59,20 +81,25 @@ public class MainActivity extends Activity {
     String pendingPdfText = "";
     TextRecognizer textRecognizer;
 
+    int sysInsetLeft = 0, sysInsetTop = 0, sysInsetRight = 0, sysInsetBottom = 0;
+
     @Override
     public void onCreate(Bundle b) {
         super.onCreate(b);
         try {
             prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
             darkGlass = prefs.getBoolean(KEY_DARK_GLASS, false);
-            theme = new GlassTheme(this, darkGlass);
+            reducedEffects = prefs.getBoolean(KEY_REDUCED_FX, false);
+            engine = new LiquidGlassEngine(this, darkGlass, reducedEffects);
             db = new DB(this);
             try {
                 textRecognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS);
             } catch (Throwable ignored) {
                 textRecognizer = null;
             }
-            showUsers();
+            ensureActiveUserSelected();
+            initShell();
+            renderCurrentScreen();
             applySystemBars();
         } catch (Throwable t) {
             showStartupError(t);
@@ -84,7 +111,7 @@ public class MainActivity extends Activity {
         LinearLayout l = new LinearLayout(this);
         l.setOrientation(LinearLayout.VERTICAL);
         l.setPadding(36, 96, 36, 64);
-        l.setBackgroundColor(Color.rgb(243, 247, 246));
+        l.setBackgroundColor(Color.rgb(240, 247, 248));
 
         TextView title = new TextView(this);
         title.setText("تعذر فتح الواجهة — تفاصيل الخطأ:");
@@ -113,10 +140,122 @@ public class MainActivity extends Activity {
     @Override
     @SuppressWarnings("deprecation")
     public void onBackPressed() {
-        if (activeUserId != -1) {
-            showUsers();
+        if (currentScreen == SCREEN_ADD || currentScreen == SCREEN_PDF) {
+            navigateTo(lastMainTab);
+        } else if (currentScreen != TAB_HOME) {
+            navigateTo(TAB_HOME);
         } else {
             super.onBackPressed();
+        }
+    }
+
+    // ==================== SHELL & NAVIGATION ====================
+
+    void initShell() {
+        backdrop = new LiquidGlassComponents.LiquidBackdropView(this, engine);
+
+        scrollView = new ScrollView(this);
+        scrollView.setFillViewport(true);
+        scrollView.setVerticalScrollBarEnabled(false);
+        scrollView.setClipToPadding(false);
+        scrollView.setOnScrollChangeListener((v, sx, sy, osx, osy) -> invalidateGlassViews(root));
+
+        root = column();
+        scrollView.addView(root, new ScrollView.LayoutParams(-1, -2));
+        backdrop.addView(scrollView, new FrameLayout.LayoutParams(-1, -1));
+
+        LiquidGlassComponents.TabItem[] navItems = {
+            new LiquidGlassComponents.TabItem(TAB_HOME, "الرئيسية", LiquidGlassComponents.IconKind.HOME),
+            new LiquidGlassComponents.TabItem(TAB_HISTORY, "السجل", LiquidGlassComponents.IconKind.HISTORY),
+            new LiquidGlassComponents.TabItem(TAB_STATS, "الإحصائيات", LiquidGlassComponents.IconKind.STATS),
+            new LiquidGlassComponents.TabItem(TAB_SETTINGS, "الإعدادات", LiquidGlassComponents.IconKind.SETTINGS)
+        };
+        tabBar = new LiquidGlassComponents.LiquidGlassTabBar(this, engine, navItems, 0);
+        tabBar.setOnTabSelectedListener(this::navigateTo);
+
+        FrameLayout.LayoutParams tbp = new FrameLayout.LayoutParams(-1, -2);
+        tbp.gravity = Gravity.BOTTOM;
+        backdrop.addView(tabBar, tbp);
+
+        backdrop.setOnApplyWindowInsetsListener((v, insets) -> {
+            try {
+                if (Build.VERSION.SDK_INT >= 30) {
+                    int[] s = Api30.readSystemInsets(insets);
+                    sysInsetLeft = s[0];
+                    sysInsetTop = s[1];
+                    sysInsetRight = s[2];
+                    sysInsetBottom = s[3];
+                } else {
+                    sysInsetLeft = insets.getSystemWindowInsetLeft();
+                    sysInsetTop = insets.getSystemWindowInsetTop();
+                    sysInsetRight = insets.getSystemWindowInsetRight();
+                    sysInsetBottom = insets.getSystemWindowInsetBottom();
+                }
+            } catch (Throwable ignored) {}
+            applyContainerInsets();
+            return insets;
+        });
+
+        setContentView(backdrop);
+        backdrop.requestApplyInsets();
+        applyContainerInsets();
+    }
+
+    void applyContainerInsets() {
+        if (root == null || tabBar == null) return;
+        boolean showDock = currentScreen >= TAB_HOME && currentScreen <= TAB_SETTINGS;
+        int dockPad = showDock ? dp(94f) : dp(28f);
+        root.setPadding(
+            dp(14f) + sysInsetLeft,
+            dp(10f) + sysInsetTop,
+            dp(14f) + sysInsetRight,
+            dockPad + sysInsetBottom
+        );
+
+        FrameLayout.LayoutParams tbp = (FrameLayout.LayoutParams) tabBar.getLayoutParams();
+        if (tbp != null) {
+            tbp.setMargins(dp(14f) + sysInsetLeft, 0, dp(14f) + sysInsetRight, dp(10f) + sysInsetBottom);
+            tabBar.setLayoutParams(tbp);
+        }
+        tabBar.setVisibility(showDock ? View.VISIBLE : View.GONE);
+    }
+
+    void navigateTo(int screenId) {
+        if (screenId >= TAB_HOME && screenId <= TAB_SETTINGS) {
+            lastMainTab = screenId;
+            if (tabBar != null) tabBar.setSelectedTabId(screenId);
+            if (backdrop != null) backdrop.animatePhaseTo(screenId * 0.25f);
+        }
+        currentScreen = screenId;
+        applyContainerInsets();
+        renderCurrentScreen();
+        if (scrollView != null) scrollView.scrollTo(0, 0);
+    }
+
+    void rebuildThemeShell() {
+        engine = new LiquidGlassEngine(this, darkGlass, reducedEffects);
+        initShell();
+        if (currentScreen >= TAB_HOME && currentScreen <= TAB_SETTINGS) {
+            tabBar.setSelectedTabId(currentScreen);
+        }
+        renderCurrentScreen();
+        applySystemBars();
+    }
+
+    void invalidateGlassViews(View v) {
+        if (v == null || engine.reducedEffects) return;
+        if (v instanceof LiquidGlassComponents.LiquidGlassCard
+            || v instanceof LiquidGlassComponents.LiquidGlassButton
+            || v instanceof LiquidGlassComponents.LiquidGlassTabs
+            || v instanceof LiquidGlassComponents.LiquidGlassInput
+            || v instanceof LiquidGlassComponents.LiquidGlassBadge) {
+            v.invalidate();
+        }
+        if (v instanceof ViewGroup) {
+            ViewGroup vg = (ViewGroup) v;
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                invalidateGlassViews(vg.getChildAt(i));
+            }
         }
     }
 
@@ -172,35 +311,80 @@ public class MainActivity extends Activity {
         }
     }
 
-    void toggleGlassTheme() {
-        darkGlass = !darkGlass;
-        prefs.edit().putBoolean(KEY_DARK_GLASS, darkGlass).apply();
-        theme = new GlassTheme(this, darkGlass);
-        applySystemBars();
-        if (activeUserId == -1) {
-            showUsers();
-        } else {
-            showProfile();
+    // ==================== USER SELECTION HELPERS ====================
+
+    void ensureActiveUserSelected() {
+        int savedId = prefs.getInt(KEY_LAST_USER_ID, -1);
+        ArrayList<UserItem> users = loadUsers();
+        if (users.isEmpty()) {
+            activeUserId = -1;
+            activeUserName = "";
+            return;
+        }
+        for (UserItem u : users) {
+            if (u.id == savedId) {
+                activeUserId = u.id;
+                activeUserName = u.name;
+                return;
+            }
+        }
+        activeUserId = users.get(0).id;
+        activeUserName = users.get(0).name;
+        prefs.edit().putInt(KEY_LAST_USER_ID, activeUserId).apply();
+    }
+
+    void setActiveUser(int id, String name) {
+        activeUserId = id;
+        activeUserName = name;
+        prefs.edit().putInt(KEY_LAST_USER_ID, id).apply();
+        renderCurrentScreen();
+    }
+
+    // ==================== RENDER DISPATCHER ====================
+
+    void renderCurrentScreen() {
+        root.removeAllViews();
+        switch (currentScreen) {
+            case TAB_HOME:
+                renderHomeScreen();
+                break;
+            case TAB_HISTORY:
+                renderHistoryScreen();
+                break;
+            case TAB_STATS:
+                renderStatsScreen();
+                break;
+            case TAB_SETTINGS:
+                renderSettingsScreen();
+                break;
+            case SCREEN_ADD:
+                renderAddScreen();
+                break;
+            case SCREEN_PDF:
+                renderPdfScreen();
+                break;
         }
     }
 
+    // ==================== UI PRIMITIVES ====================
+
     int dp(float v) {
-        return theme.dp(v);
+        return engine.dp(v);
     }
 
     TextView text(String value, float sizeSp, boolean bold) {
         TextView t = new TextView(this);
         t.setText(value);
         t.setTextSize(sizeSp);
-        t.setTextColor(theme.textPrimary);
+        t.setTextColor(engine.textPrimary);
         t.setTypeface(null, bold ? Typeface.BOLD : Typeface.NORMAL);
-        t.setLineSpacing(dp(2), 1.05f);
+        t.setLineSpacing(dp(2f), 1.08f);
         return t;
     }
 
     TextView muted(String value, float sizeSp) {
         TextView t = text(value, sizeSp, false);
-        t.setTextColor(theme.textMuted);
+        t.setTextColor(engine.textMuted);
         return t;
     }
 
@@ -223,257 +407,89 @@ public class MainActivity extends Activity {
         return l;
     }
 
-    LinearLayout card(float radiusDp) {
-        LinearLayout l = column();
-        l.setPadding(dp(16), dp(15), dp(16), dp(18));
-        l.setBackground(theme.glassCard(radiusDp));
-        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-1, -2);
-        p.setMargins(0, dp(6), 0, dp(6));
-        root.addView(l, p);
-        return l;
+    LiquidGlassComponents.LiquidGlassCard glassCard(float radiusDp) {
+        LiquidGlassComponents.LiquidGlassCard card =
+            new LiquidGlassComponents.LiquidGlassCard(this, engine)
+                .surface(LiquidGlassEngine.SurfaceKind.HYBRID)
+                .radius(radiusDp);
+        card.setPadding(dp(16f), dp(15f), dp(16f), dp(18f));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+        lp.setMargins(0, dp(5f), 0, dp(7f));
+        root.addView(card, lp);
+        return card;
     }
 
-    LinearLayout card() {
-        return card(22f);
+    LinearLayout innerBox(LiquidGlassComponents.LiquidGlassCard card) {
+        LinearLayout inner = column();
+        card.addView(inner, new FrameLayout.LayoutParams(-1, -2));
+        return inner;
     }
 
-    LinearLayout subCard(LinearLayout parent, float radiusDp) {
-        LinearLayout l = column();
-        l.setPadding(dp(12), dp(10), dp(12), dp(10));
-        l.setBackground(theme.glassSubCard(radiusDp));
-        parent.addView(l, new LinearLayout.LayoutParams(-1, -2));
-        return l;
+    LiquidGlassComponents.LiquidGlassCard subGlassBox(LinearLayout parent, float radiusDp) {
+        LiquidGlassComponents.LiquidGlassCard box =
+            new LiquidGlassComponents.LiquidGlassCard(this, engine)
+                .surface(LiquidGlassEngine.SurfaceKind.FROSTED)
+                .radius(radiusDp);
+        box.setPadding(dp(12f), dp(10f), dp(12f), dp(12f));
+        parent.addView(box, new LinearLayout.LayoutParams(-1, -2));
+        return box;
     }
 
-    View divider(LinearLayout parent, int topDp, int bottomDp) {
-        View v = new View(this);
-        v.setBackgroundColor(theme.dividerColor);
-        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-1, Math.max(1, dp(0.8f)));
-        p.setMargins(0, dp(topDp), 0, dp(bottomDp));
-        parent.addView(v, p);
-        return v;
+    LiquidGlassComponents.LiquidGlassButton glassButton(
+        String label, LiquidGlassComponents.IconKind icon, boolean tinted, int color) {
+        return new LiquidGlassComponents.LiquidGlassButton(this, engine, label, icon, tinted, color);
     }
 
-    void space(LinearLayout parent, int heightDp) {
+    LiquidGlassComponents.LiquidGlassButton iconButton(
+        LiquidGlassComponents.IconKind icon, int tintColor) {
+        LiquidGlassComponents.LiquidGlassButton b =
+            new LiquidGlassComponents.LiquidGlassButton(this, engine, "", icon, false, tintColor);
+        b.setIconOnlyPadding();
+        b.setCornerRadiusDp(14f);
+        return b;
+    }
+
+    LiquidGlassComponents.LiquidGlassBadge statusBadge(LiquidGlassEngine.BpStatus st) {
+        return new LiquidGlassComponents.LiquidGlassBadge(
+            this, engine, st.label, st.color, st.textColor, true);
+    }
+
+    LiquidGlassComponents.LiquidGlassBadge infoBadge(String label, int color) {
+        return new LiquidGlassComponents.LiquidGlassBadge(
+            this, engine, label, color, color, false);
+    }
+
+    void space(LinearLayout parent, float heightDp) {
         View v = new View(this);
         parent.addView(v, new LinearLayout.LayoutParams(1, dp(heightDp)));
     }
 
-    void hSpace(LinearLayout parent, int widthDp) {
+    void hSpace(LinearLayout parent, float widthDp) {
         View v = new View(this);
         parent.addView(v, new LinearLayout.LayoutParams(dp(widthDp), 1));
     }
 
-    Button glassButton(String label, int style) {
-        // style: 0 = secondary, 1 = primary, 2 = danger
-        Button b = new Button(this);
-        b.setText(label);
-        b.setTextSize(14f);
-        b.setTypeface(null, Typeface.BOLD);
-        b.setAllCaps(false);
-        b.setStateListAnimator(null);
-        b.setMinHeight(dp(44));
-        b.setMinimumHeight(dp(44));
-        b.setPadding(dp(14), dp(8), dp(14), dp(10));
-        if (style == 1) {
-            b.setTextColor(theme.textOnAccent);
-            b.setBackground(theme.glassPrimaryButton(14f));
-        } else if (style == 2) {
-            b.setTextColor(theme.dangerText);
-            b.setBackground(theme.glassDangerButton(14f));
-        } else {
-            b.setTextColor(theme.dark ? theme.textPrimary : theme.accent);
-            b.setBackground(theme.glassSecondaryButton(14f));
-        }
-        return b;
+    void divider(LinearLayout parent, float topDp, float bottomDp) {
+        View v = new View(this);
+        v.setBackgroundColor(engine.dividerColor);
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-1, Math.max(1, dp(0.8f)));
+        p.setMargins(0, dp(topDp), 0, dp(bottomDp));
+        parent.addView(v, p);
     }
 
-    LinearLayout.LayoutParams weightedParams(float weight) {
-        return new LinearLayout.LayoutParams(0, -2, weight);
+    LinearLayout.LayoutParams weighted(float w) {
+        return new LinearLayout.LayoutParams(0, -2, w);
     }
 
-    EditText edit(String hint, int type) {
-        EditText e = new EditText(this);
-        e.setHint(hint);
-        e.setTextSize(15f);
-        e.setSingleLine(true);
-        e.setTextColor(theme.textPrimary);
-        e.setHintTextColor(theme.textMuted);
-        e.setInputType(type);
-        e.setMinHeight(dp(46));
-        e.setPadding(dp(14), dp(10), dp(14), dp(10));
-        e.setBackground(theme.glassInput(14f));
-        e.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
-        e.setTextAlignment(View.TEXT_ALIGNMENT_VIEW_START);
-        e.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
-        return e;
-    }
-
-    LinearLayout statusPill(GlassTheme.BpStatus status) {
-        LinearLayout pill = row();
-        pill.setPadding(dp(10), dp(4), dp(10), dp(4));
-        pill.setBackground(theme.glassPill(status.color));
-
-        View dot = new View(this);
-        dot.setBackground(theme.glassCircleDot(status.color));
-        LinearLayout.LayoutParams dpDot = new LinearLayout.LayoutParams(dp(8), dp(8));
-        pill.addView(dot, dpDot);
-
-        hSpace(pill, 6);
-
-        TextView label = text(status.label, 11.5f, true);
-        label.setTextColor(status.textColor);
-        pill.addView(label);
-        return pill;
-    }
-
-    LinearLayout tagPill(String value, int color) {
-        LinearLayout pill = row();
-        pill.setPadding(dp(10), dp(4), dp(10), dp(4));
-        pill.setBackground(theme.glassPill(color));
-        TextView t = text(value, 11.5f, true);
-        t.setTextColor(color);
-        pill.addView(t);
-        return pill;
-    }
-
-    LinearLayout sectionHeader(String title, String trailing) {
+    void sectionTitle(String title, String trailing) {
         LinearLayout r = row();
-        LinearLayout.LayoutParams rp = new LinearLayout.LayoutParams(-1, -2);
-        rp.setMargins(dp(4), dp(10), dp(4), dp(4));
-        TextView t = text(title, 17f, true);
-        r.addView(t, weightedParams(1f));
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-1, -2);
+        p.setMargins(dp(4f), dp(8f), dp(4f), dp(4f));
+        r.addView(text(title, 16f, true), weighted(1f));
         if (trailing != null && !trailing.isEmpty()) {
-            TextView tr = muted(trailing, 12.5f);
-            r.addView(tr);
+            r.addView(muted(trailing, 12f));
         }
-        root.addView(r, rp);
-        return r;
-    }
-
-    @SuppressWarnings("deprecation")
-    void base(String subtitle) {
-        FrameLayout frame = new FrameLayout(this);
-        frame.setBackground(theme.backdrop());
-
-        scrollView = new ScrollView(this);
-        scrollView.setFillViewport(true);
-        scrollView.setVerticalScrollBarEnabled(false);
-        scrollView.setClipToPadding(false);
-
-        root = column();
-        root.setPadding(dp(14), dp(14), dp(14), dp(28));
-        scrollView.addView(root);
-        frame.addView(scrollView, new FrameLayout.LayoutParams(-1, -1));
-
-        // Edge-to-edge WindowInsets support (essential for Android 15 / targetSdk 35)
-        frame.setOnApplyWindowInsetsListener((v, insets) -> {
-            int top = 0, bottom = 0, left = 0, right = 0;
-            try {
-                if (Build.VERSION.SDK_INT >= 30) {
-                    int[] s = Api30.readSystemInsets(insets);
-                    left = s[0];
-                    top = s[1];
-                    right = s[2];
-                    bottom = s[3];
-                } else {
-                    top = insets.getSystemWindowInsetTop();
-                    bottom = insets.getSystemWindowInsetBottom();
-                    left = insets.getSystemWindowInsetLeft();
-                    right = insets.getSystemWindowInsetRight();
-                }
-            } catch (Throwable ignored) {}
-            root.setPadding(dp(14) + left, dp(12) + top, dp(14) + right, dp(28) + bottom);
-            return insets;
-        });
-
-        setContentView(frame);
-        frame.requestApplyInsets();
-
-        // Frosted glass header card
-        LinearLayout header = column();
-        header.setPadding(dp(18), dp(16), dp(18), dp(20));
-        header.setBackground(theme.glassHeader(24f));
-
-        LinearLayout headerRow = row();
-
-        // Subtle glass app emblem
-        TextView emblem = new TextView(this);
-        emblem.setText("♥");
-        emblem.setTextSize(20f);
-        emblem.setTextColor(Color.WHITE);
-        emblem.setGravity(Gravity.CENTER);
-        emblem.setBackground(theme.glassHeaderIconButton(15f));
-        headerRow.addView(emblem, new LinearLayout.LayoutParams(dp(44), dp(44)));
-
-        hSpace(headerRow, 12);
-
-        LinearLayout titleCol = column();
-        TextView h = text("دفتر ضغط الدم", 22f, true);
-        h.setTextColor(Color.WHITE);
-        titleCol.addView(h);
-
-        TextView sub = text(subtitle, 13f, false);
-        sub.setTextColor(Color.argb(225, 224, 248, 246));
-        titleCol.addView(sub);
-        headerRow.addView(titleCol, weightedParams(1f));
-
-        hSpace(headerRow, 8);
-
-        // Glass mode toggle pill (Light Crystal <-> Dark Aurora)
-        Button themeToggle = new Button(this);
-        themeToggle.setText(darkGlass ? "☀️" : "🌙");
-        themeToggle.setTextSize(17f);
-        themeToggle.setAllCaps(false);
-        themeToggle.setStateListAnimator(null);
-        themeToggle.setPadding(0, 0, 0, 0);
-        themeToggle.setBackground(theme.glassHeaderIconButton(15f));
-        themeToggle.setContentDescription(darkGlass ? "التبديل إلى الثيم الزجاجي الفاتح" : "التبديل إلى الثيم الزجاجي الداكن");
-        themeToggle.setOnClickListener(v -> toggleGlassTheme());
-        headerRow.addView(themeToggle, new LinearLayout.LayoutParams(dp(44), dp(44)));
-
-        header.addView(headerRow);
-        LinearLayout.LayoutParams hp = new LinearLayout.LayoutParams(-1, -2);
-        hp.setMargins(0, 0, 0, dp(8));
-        root.addView(header, hp);
-    }
-
-    void styleDialog(AlertDialog dialog) {
-        Window w = dialog.getWindow();
-        if (w != null) {
-            w.setBackgroundDrawable(theme.glassDialog(24f));
-            if (Build.VERSION.SDK_INT >= 31) {
-                try {
-                    Api31.applyDialogBlur(w, dp(24));
-                } catch (Throwable ignored) {}
-            }
-            WindowManager.LayoutParams lp = w.getAttributes();
-            lp.width = (int) (getResources().getDisplayMetrics().widthPixels * 0.90f);
-            w.setAttributes(lp);
-        }
-        Button pos = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
-        Button neg = dialog.getButton(AlertDialog.BUTTON_NEGATIVE);
-        Button neu = dialog.getButton(AlertDialog.BUTTON_NEUTRAL);
-        if (pos != null) {
-            pos.setTextColor(theme.accent);
-            pos.setTypeface(null, Typeface.BOLD);
-            pos.setAllCaps(false);
-        }
-        if (neg != null) {
-            neg.setTextColor(theme.textMuted);
-            neg.setAllCaps(false);
-        }
-        if (neu != null) {
-            neu.setTextColor(theme.accent);
-            neu.setAllCaps(false);
-        }
-    }
-
-    AlertDialog.Builder themedDialogBuilder() {
-        int res = darkGlass
-            ? android.R.style.Theme_Material_Dialog_Alert
-            : android.R.style.Theme_Material_Light_Dialog_Alert;
-        return new AlertDialog.Builder(this, res);
+        root.addView(r, p);
     }
 
     String ltr(String s) {
@@ -484,462 +500,411 @@ public class MainActivity extends Activity {
         if (name == null) return "؟";
         String trimmed = name.trim();
         if (trimmed.isEmpty()) return "؟";
-        int cp = trimmed.codePointAt(0);
-        return new String(Character.toChars(cp));
+        return new String(Character.toChars(trimmed.codePointAt(0)));
     }
 
-    // ==================== USERS SCREEN ====================
+    // ==================== HEADER BAR ====================
 
-    void showUsers() {
-        activeUserId = -1;
-        base("متابعة قياساتك المنزلية بوضوح وأناقة");
+    void addTopHeader(String subtitle, boolean isSubScreen) {
+        LiquidGlassComponents.LiquidGlassCard headerCard =
+            new LiquidGlassComponents.LiquidGlassCard(this, engine)
+                .surface(LiquidGlassEngine.SurfaceKind.HYBRID)
+                .floating(true)
+                .radius(24f);
+        headerCard.setPadding(dp(14f), dp(12f), dp(14f), dp(14f));
+        LinearLayout.LayoutParams hp = new LinearLayout.LayoutParams(-1, -2);
+        hp.setMargins(0, 0, 0, dp(8f));
+        root.addView(headerCard, hp);
 
-        LinearLayout hero = card(22f);
-        TextView welcome = text("مرحبًا بك 👋", 19f, true);
-        hero.addView(welcome);
-        space(hero, 4);
-        hero.addView(muted("اختر الشخص لفتح سجله الصحي ومشاهدة الرسوم البيانية، أو أضف مستخدمًا جديدًا.", 13.5f));
-        space(hero, 14);
+        LinearLayout headerRow = row();
+        headerCard.addView(headerRow, new FrameLayout.LayoutParams(-1, -2));
 
-        Button add = glassButton("＋  إضافة مستخدم جديد", 1);
-        hero.addView(add, new LinearLayout.LayoutParams(-1, -2));
-        add.setOnClickListener(v -> addUserDialog());
-
-        Cursor cur = db.getReadableDatabase().rawQuery(
-            "SELECT u.id, u.name, " +
-                "(SELECT COUNT(*) FROM readings r WHERE r.user_id = u.id) AS cnt, " +
-                "(SELECT r2.sys1 || '/' || r2.dia1 FROM readings r2 WHERE r2.user_id = u.id ORDER BY r2.id DESC LIMIT 1) AS last_bp, " +
-                "(SELECT r3.created FROM readings r3 WHERE r3.user_id = u.id ORDER BY r3.id DESC LIMIT 1) AS last_date " +
-                "FROM users u ORDER BY u.name COLLATE NOCASE",
-            null);
-
-        int userCount = cur.getCount();
-        sectionHeader("المستخدمون", userCount > 0 ? userCount + " ملف" : "");
-
-        if (!cur.moveToFirst()) {
-            LinearLayout empty = card(20f);
-            TextView icon = text("🫧", 34f, false);
-            icon.setGravity(Gravity.CENTER);
-            empty.addView(icon);
-            space(empty, 6);
-            TextView t = text("لا يوجد مستخدمون بعد", 16f, true);
-            t.setGravity(Gravity.CENTER);
-            empty.addView(t);
-            space(empty, 4);
-            TextView sub = muted("اضغط على زر «إضافة مستخدم جديد» للبدء في تسجيل قياساتك.", 13f);
-            sub.setGravity(Gravity.CENTER);
-            empty.addView(sub);
+        if (isSubScreen) {
+            LiquidGlassComponents.LiquidGlassButton backBtn =
+                iconButton(LiquidGlassComponents.IconKind.BACK, engine.textPrimary);
+            backBtn.setOnClickListener(v -> navigateTo(lastMainTab));
+            headerRow.addView(backBtn, new LinearLayout.LayoutParams(dp(40f), dp(40f)));
+            hSpace(headerRow, 10f);
         } else {
-            do {
-                final int id = cur.getInt(0);
-                final String name = cur.getString(1);
-                final int cnt = cur.getInt(2);
-                final String lastBp = cur.isNull(3) ? null : cur.getString(3);
-                final String lastDate = cur.isNull(4) ? null : cur.getString(4);
-
-                LinearLayout item = card(20f);
-                LinearLayout topRow = row();
-
-                TextView avatar = new TextView(this);
-                avatar.setText(initialLetter(name));
-                avatar.setTextSize(19f);
-                avatar.setTypeface(null, Typeface.BOLD);
-                avatar.setTextColor(Color.WHITE);
-                avatar.setGravity(Gravity.CENTER);
-                avatar.setBackground(theme.glassAvatar(theme.avatarColorFor(name)));
-                topRow.addView(avatar, new LinearLayout.LayoutParams(dp(48), dp(48)));
-
-                hSpace(topRow, 12);
-
-                LinearLayout infoCol = column();
-                infoCol.addView(text(name, 18f, true));
-                space(infoCol, 2);
-                if (cnt == 0) {
-                    infoCol.addView(muted("لا توجد قياسات مسجلة بعد", 12.5f));
-                } else {
-                    String summary = cnt + (cnt == 1 ? " قياس" : cnt == 2 ? " قياسان" : " قياسات");
-                    if (lastBp != null) summary += "  •  آخر قراءة: " + ltr(lastBp);
-                    infoCol.addView(muted(summary, 12.5f));
-                }
-                topRow.addView(infoCol, weightedParams(1f));
-
-                if (lastBp != null) {
-                    String[] parts = lastBp.split("/");
-                    if (parts.length == 2) {
-                        int ls = parseInt(parts[0]);
-                        int ld = parseInt(parts[1]);
-                        if (ls > 0 && ld > 0) {
-                            topRow.addView(statusPill(theme.classify(ls, ld)));
-                        }
-                    }
-                }
-
-                item.addView(topRow);
-
-                if (lastDate != null && !lastDate.isEmpty()) {
-                    space(item, 6);
-                    TextView dt = muted("آخر تحديث: " + ltr(lastDate), 11.5f);
-                    item.addView(dt);
-                }
-
-                space(item, 12);
-
-                LinearLayout actions = row();
-                Button open = glassButton("فتح السجل", 1);
-                open.setOnClickListener(v -> {
-                    activeUserId = id;
-                    activeUserName = name;
-                    showProfile();
-                });
-                actions.addView(open, weightedParams(1.6f));
-
-                hSpace(actions, 8);
-
-                Button del = glassButton("حذف", 2);
-                del.setOnClickListener(v -> {
-                    AlertDialog dlg = themedDialogBuilder()
-                        .setTitle("حذف المستخدم")
-                        .setMessage("سيتم حذف «" + name + "» وجميع قياساته نهائيًا. هل تريد المتابعة؟")
-                        .setNegativeButton("إلغاء", null)
-                        .setPositiveButton("حذف", (d, w) -> {
-                            db.deleteUser(id);
-                            showUsers();
-                        })
-                        .create();
-                    dlg.show();
-                    styleDialog(dlg);
-                });
-                actions.addView(del, weightedParams(1f));
-
-                item.addView(actions);
-            } while (cur.moveToNext());
+            // App heart emblem in clear tinted glass
+            LiquidGlassComponents.LiquidGlassCard emblem =
+                new LiquidGlassComponents.LiquidGlassCard(this, engine)
+                    .surface(LiquidGlassEngine.SurfaceKind.TINTED)
+                    .tint(engine.accent, engine.dark ? 0.65f : 0.85f)
+                    .radius(14f);
+            emblem.setPadding(dp(9f), dp(9f), dp(9f), dp(11f));
+            LiquidGlassComponents.GlassIconView hv =
+                new LiquidGlassComponents.GlassIconView(this, LiquidGlassComponents.IconKind.HEART, Color.WHITE);
+            emblem.addView(hv, new FrameLayout.LayoutParams(-1, -1));
+            headerRow.addView(emblem, new LinearLayout.LayoutParams(dp(42f), dp(42f)));
+            hSpace(headerRow, 10f);
         }
-        cur.close();
 
-        // Subtle disclaimer footer glass pill
-        space(root, 6);
-        LinearLayout note = card(18f);
-        TextView disc = muted(
-            "تنبيه: هذا التطبيق دفتر شخصي لتسجيل ومتابعة القراءات المنزلية فقط، ولا يُغني عن استشارة الطبيب أو التشخيص الطبي.",
-            12f);
-        disc.setGravity(Gravity.CENTER);
-        note.addView(disc);
+        LinearLayout titleCol = column();
+        titleCol.addView(text("دفتر ضغط الدم", 19.5f, true));
+        if (subtitle != null && !subtitle.isEmpty()) {
+            titleCol.addView(muted(subtitle, 12f));
+        }
+        headerRow.addView(titleCol, weighted(1f));
+
+        if (!isSubScreen && activeUserId != -1) {
+            // Compact user switcher glass pill
+            LiquidGlassComponents.LiquidGlassButton userChip = glassButton(
+                activeUserName + " ▾", LiquidGlassComponents.IconKind.USER, false, engine.accent);
+            userChip.setCornerRadiusDp(16f);
+            userChip.setMaxLabelWidthDp(86f);
+            userChip.setOnClickListener(v -> showUserSwitcherDialog());
+            headerRow.addView(userChip, new LinearLayout.LayoutParams(-2, dp(38f)));
+            hSpace(headerRow, 6f);
+        }
+
+        LiquidGlassComponents.LiquidGlassButton themeBtn = iconButton(
+            darkGlass ? LiquidGlassComponents.IconKind.SUN : LiquidGlassComponents.IconKind.MOON,
+            engine.accent);
+        themeBtn.setContentDescription(darkGlass ? "الوضع الفاتح" : "الوضع الداكن");
+        themeBtn.setOnClickListener(v -> {
+            darkGlass = !darkGlass;
+            prefs.edit().putBoolean(KEY_DARK_GLASS, darkGlass).apply();
+            rebuildThemeShell();
+        });
+        headerRow.addView(themeBtn, new LinearLayout.LayoutParams(dp(40f), dp(40f)));
     }
 
-    void addUserDialog() {
-        LinearLayout container = column();
-        container.setPadding(dp(20), dp(12), dp(20), dp(8));
-        container.addView(muted("أدخل اسم الشخص لإنشاء دفتر قياسات مستقل له:", 13f));
-        space(container, 10);
-        EditText name = edit("مثال: أحمد، والدتي...", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_WORDS);
-        container.addView(name, new LinearLayout.LayoutParams(-1, -2));
+    // ==================== 1. MAIN SCREEN (HOME) ====================
 
-        AlertDialog dlg = themedDialogBuilder()
-            .setTitle("إضافة مستخدم جديد")
-            .setView(container)
-            .setNegativeButton("إلغاء", null)
-            .setPositiveButton("حفظ", (d, w) -> {
-                String n = name.getText().toString().trim();
-                if (n.isEmpty()) {
-                    toast("يرجى كتابة الاسم");
-                    return;
-                }
-                db.addUser(n);
-                showUsers();
-            })
-            .create();
-        dlg.show();
-        styleDialog(dlg);
-    }
+    void renderHomeScreen() {
+        addTopHeader("متابعة ضغط الدم اليومية", false);
 
-    // ==================== PROFILE SCREEN ====================
+        if (activeUserId == -1) {
+            renderEmptyUsersOnboarding();
+            return;
+        }
 
-    void showProfile() {
-        base("سجل: " + activeUserName);
-
-        // Side-by-side navigation & export bar
-        LinearLayout topActions = row();
-        LinearLayout.LayoutParams tap = new LinearLayout.LayoutParams(-1, -2);
-        tap.setMargins(0, dp(2), 0, dp(8));
-
-        Button back = glassButton("→  المستخدمون", 0);
-        back.setOnClickListener(v -> showUsers());
-        topActions.addView(back, weightedParams(1f));
-
-        hSpace(topActions, 10);
-
-        Button pdf = glassButton("📄  تصدير PDF", 1);
-        pdf.setOnClickListener(v -> exportPdf());
-        topActions.addView(pdf, weightedParams(1f));
-
-        root.addView(topActions, tap);
-
-        // Load readings once to populate stats, chart, and list cleanly
         ArrayList<Reading> readings = loadReadings(activeUserId);
 
+        // Hero Card: Latest BP Reading + Visual Indicator + Heart Rate
+        LiquidGlassComponents.LiquidGlassCard heroCard = glassCard(24f);
+        heroCard.floating(true);
+        LinearLayout hero = innerBox(heroCard);
+
+        LinearLayout topMeta = row();
+        topMeta.addView(text("آخر قراءة مسجلة", 15f, true), weighted(1f));
         if (!readings.isEmpty()) {
-            addStatsSummaryCard(readings);
+            Reading latest = readings.get(0);
+            int s = (int) Math.round(latest.avgSys());
+            int d = (int) Math.round(latest.avgDia());
+            topMeta.addView(statusBadge(engine.classify(s, d)));
         }
-        if (readings.size() >= 2) {
-            addTrendChartCard(readings);
-        }
-
-        // New measurement form card
-        addNewMeasurementCard();
-
-        // History section
-        sectionHeader("سجل القياسات", readings.isEmpty() ? "" : readings.size() + " قراءة");
+        hero.addView(topMeta);
+        space(hero, 10f);
 
         if (readings.isEmpty()) {
-            LinearLayout empty = card(20f);
-            TextView ic = text("📊", 32f, false);
-            ic.setGravity(Gravity.CENTER);
-            empty.addView(ic);
-            space(empty, 6);
-            TextView t = text("لا توجد قياسات مسجلة بعد", 15.5f, true);
-            t.setGravity(Gravity.CENTER);
-            empty.addView(t);
-            space(empty, 4);
-            TextView sub = muted("أدخل أول قراءة في البطاقة أعلاه أو استخدم الكاميرا الذكية.", 12.5f);
-            sub.setGravity(Gravity.CENTER);
-            empty.addView(sub);
+            TextView emptyTitle = text("لا توجد قياسات مسجلة بعد", 18f, true);
+            emptyTitle.setGravity(Gravity.CENTER);
+            hero.addView(emptyTitle);
+            space(hero, 4f);
+            TextView emptySub = muted("سجّل أول قياس لضغط الدم يدويًا أو باستخدام الكاميرا الذكية.", 13f);
+            emptySub.setGravity(Gravity.CENTER);
+            hero.addView(emptySub);
+            space(hero, 14f);
+            LiquidGlassComponents.LiquidGlassButton startBtn =
+                glassButton("تسجيل أول قياس", LiquidGlassComponents.IconKind.PLUS, true, engine.accent);
+            startBtn.setOnClickListener(v -> navigateTo(SCREEN_ADD));
+            hero.addView(startBtn, new LinearLayout.LayoutParams(-1, dp(44f)));
         } else {
-            for (Reading r : readings) {
-                addReadingCard(r);
+            Reading latest = readings.get(0);
+            int dispSys = (int) Math.round(latest.avgSys());
+            int dispDia = (int) Math.round(latest.avgDia());
+            LiquidGlassEngine.BpStatus status = engine.classify(dispSys, dispDia);
+
+            // Large BP readout + SYS / DIA split tiles
+            LinearLayout mainRow = row();
+            LinearLayout valCol = column();
+            LinearLayout numRow = row();
+            TextView bigVal = text(ltr(dispSys + " / " + dispDia), 34f, true);
+            bigVal.setTextColor(engine.accent);
+            numRow.addView(bigVal);
+            hSpace(numRow, 6f);
+            TextView unit = muted("mmHg", 13f);
+            unit.setPadding(0, dp(10f), 0, 0);
+            numRow.addView(unit);
+            valCol.addView(numRow);
+
+            String timeMeta = ltr(latest.created) + (latest.period.isEmpty() ? "" : "  •  " + latest.period);
+            valCol.addView(muted(timeMeta, 12f));
+            mainRow.addView(valCol, weighted(1f));
+
+            // Pulse pill
+            LiquidGlassComponents.LiquidGlassCard pulseTile =
+                new LiquidGlassComponents.LiquidGlassCard(this, engine)
+                    .surface(LiquidGlassEngine.SurfaceKind.FROSTED)
+                    .tint(engine.pulseColor, engine.dark ? 0.16f : 0.10f)
+                    .radius(16f);
+            pulseTile.setPadding(dp(12f), dp(8f), dp(12f), dp(10f));
+            LinearLayout ptInner = column();
+            ptInner.setGravity(Gravity.CENTER);
+            LinearLayout hrHead = row();
+            hrHead.setGravity(Gravity.CENTER);
+            hrHead.addView(new LiquidGlassComponents.GlassIconView(
+                this, LiquidGlassComponents.IconKind.HEART, engine.pulseColor),
+                new LinearLayout.LayoutParams(dp(14f), dp(14f)));
+            hSpace(hrHead, 4f);
+            hrHead.addView(muted("النبض", 11f));
+            ptInner.addView(hrHead);
+            TextView hrVal = text(latest.pulse != null ? String.valueOf(latest.pulse) : "—", 19f, true);
+            hrVal.setTextColor(engine.pulseColor);
+            hrVal.setGravity(Gravity.CENTER);
+            ptInner.addView(hrVal);
+            pulseTile.addView(ptInner, new FrameLayout.LayoutParams(-2, -2));
+            mainRow.addView(pulseTile);
+            hero.addView(mainRow);
+
+            space(hero, 10f);
+
+            // SYS / DIA breakdown row
+            LinearLayout splitRow = row();
+            splitRow.addView(metricSubTile("الضغط الانقباضي (SYS)", String.valueOf(dispSys), engine.sysColor), weighted(1f));
+            hSpace(splitRow, 8f);
+            splitRow.addView(metricSubTile("الضغط الانبساطي (DIA)", String.valueOf(dispDia), engine.diaColor), weighted(1f));
+            hero.addView(splitRow);
+
+            if (latest.sys2 != null && latest.dia2 != null) {
+                space(hero, 8f);
+                hero.addView(infoBadge(
+                    "متوسط قراءتين: " + ltr(latest.sys1 + "/" + latest.dia1 + "  |  " + latest.sys2 + "/" + latest.dia2),
+                    engine.accent));
             }
+
+            space(hero, 10f);
+            // Visual BP gauge bar
+            hero.addView(muted("المؤشر البصري لمستوى القراءة", 11.5f));
+            space(hero, 3f);
+            hero.addView(new LiquidGlassComponents.LiquidBpGaugeView(
+                this, engine, status.gaugeFraction, status.color));
+        }
+
+        // Quick Action Glass Controls (compact, well-spaced >= 8dp per Liquid Glass layout rules)
+        LinearLayout actionsRow = row();
+        LinearLayout.LayoutParams arp = new LinearLayout.LayoutParams(-1, -2);
+        arp.setMargins(0, dp(2f), 0, dp(8f));
+
+        LiquidGlassComponents.LiquidGlassButton addBtn =
+            glassButton("قياس جديد", LiquidGlassComponents.IconKind.PLUS, true, engine.accent);
+        addBtn.setOnClickListener(v -> navigateTo(SCREEN_ADD));
+        actionsRow.addView(addBtn, weighted(1.25f));
+
+        hSpace(actionsRow, 8f);
+
+        LiquidGlassComponents.LiquidGlassButton camBtn =
+            glassButton("كاميرا", LiquidGlassComponents.IconKind.CAMERA, false, engine.accent);
+        camBtn.setOnClickListener(v -> chooseMeasurementImage());
+        actionsRow.addView(camBtn, weighted(0.95f));
+
+        hSpace(actionsRow, 8f);
+
+        LiquidGlassComponents.LiquidGlassButton pdfBtn =
+            glassButton("PDF", LiquidGlassComponents.IconKind.PDF, false, engine.accent);
+        pdfBtn.setOnClickListener(v -> navigateTo(SCREEN_PDF));
+        actionsRow.addView(pdfBtn, weighted(0.8f));
+
+        root.addView(actionsRow, arp);
+
+        // Quick Trend Preview on Home if >= 2 readings
+        if (readings.size() >= 2) {
+            LiquidGlassComponents.LiquidGlassCard chartCard = glassCard(22f);
+            LinearLayout cc = innerBox(chartCard);
+            LinearLayout ch = row();
+            ch.addView(text("ملخص الاتجاه الأخير", 15f, true), weighted(1f));
+            LiquidGlassComponents.LiquidGlassButton moreStats =
+                glassButton("التفاصيل", null, false, engine.accent);
+            moreStats.setMinimumHeight(dp(34f));
+            moreStats.setOnClickListener(v -> navigateTo(TAB_STATS));
+            ch.addView(moreStats, new LinearLayout.LayoutParams(-2, dp(36f)));
+            cc.addView(ch);
+            space(cc, 6f);
+            List<LiquidGlassComponents.ChartPoint> pts = buildChartPoints(readings, 2, 8);
+            LiquidGlassComponents.LiquidBpChartView miniChart =
+                new LiquidGlassComponents.LiquidBpChartView(this, engine, pts);
+            cc.addView(miniChart, new LinearLayout.LayoutParams(-1, dp(158f)));
         }
 
         // Measurement tips card
-        LinearLayout reminder = card(20f);
-        reminder.addView(text("💡  تذكير للقياس الصحيح", 16f, true));
-        space(reminder, 6);
-        reminder.addView(muted(
-            "• استرح بهدوء 5 دقائق قبل القياس.\n" +
-                "• اجلس وظهرك مسنود وقدماك مسطحتان على الأرض.\n" +
-                "• ضع السوار على الذراع بمستوى القلب.\n" +
-                "• تجنب القهوة والتدخين والرياضة قبل القياس بـ 30 دقيقة.",
-            13f));
-        space(reminder, 6);
-        TextView disc = muted(
-            "التصنيفات الظاهرة بجانب القراءات استرشادية فقط ولا تُعد تشخيصًا طبيًا.",
-            11.5f);
-        reminder.addView(disc);
+        LiquidGlassComponents.LiquidGlassCard tipsCard = glassCard(20f);
+        LinearLayout tips = innerBox(tipsCard);
+        tips.addView(text("إرشادات القياس الدقيق", 14.5f, true));
+        space(tips, 5f);
+        tips.addView(muted(
+            "• استرح 5 دقائق بهدوء قبل القياس واجلس بظهر مسنود.\n" +
+                "• ضع السوار على الذراع بمستوى القلب دون ملابس ضيقة.\n" +
+                "• تجنب القهوة والتدخين والمجهود قبل القياس بـ 30 دقيقة.",
+            12.3f));
+        space(tips, 5f);
+        tips.addView(muted("التصنيفات الظاهرة استرشادية لمتابعة القراءات وليست تشخيصًا طبيًا.", 11.2f));
     }
 
-    ArrayList<Reading> loadReadings(int userId) {
-        ArrayList<Reading> list = new ArrayList<>();
-        Cursor cur = db.getReadableDatabase().rawQuery(
-            "SELECT id,created,sys1,dia1,sys2,dia2,pulse,period,note FROM readings WHERE user_id=? ORDER BY id DESC",
-            new String[]{String.valueOf(userId)});
-        if (cur.moveToFirst()) {
-            do {
-                list.add(new Reading(
-                    cur.getInt(0),
-                    cur.getString(1),
-                    cur.getInt(2),
-                    cur.getInt(3),
-                    cur.isNull(4) ? null : cur.getInt(4),
-                    cur.isNull(5) ? null : cur.getInt(5),
-                    cur.isNull(6) ? null : cur.getInt(6),
-                    cur.isNull(7) ? "" : cur.getString(7),
-                    cur.isNull(8) ? "" : cur.getString(8)
-                ));
-            } while (cur.moveToNext());
-        }
-        cur.close();
-        return list;
-    }
-
-    void addStatsSummaryCard(List<Reading> readings) {
-        int count = readings.size();
-        double sumSys = 0, sumDia = 0, sumPulse = 0;
-        int pulseCount = 0;
-
-        for (Reading r : readings) {
-            sumSys += r.avgSys();
-            sumDia += r.avgDia();
-            if (r.pulse != null) {
-                sumPulse += r.pulse;
-                pulseCount++;
-            }
-        }
-
-        int avgSys = (int) Math.round(sumSys / count);
-        int avgDia = (int) Math.round(sumDia / count);
-        GlassTheme.BpStatus avgStatus = theme.classify(avgSys, avgDia);
-
-        LinearLayout statsCard = card(22f);
-        LinearLayout head = row();
-        head.addView(text("ملخص الحالة", 16.5f, true), weightedParams(1f));
-        head.addView(statusPill(avgStatus));
-        statsCard.addView(head);
-        space(statsCard, 12);
-
-        LinearLayout grid = row();
-        grid.addView(statTile("المتوسط العام", ltr(avgSys + "/" + avgDia), "mmHg", theme.accent), weightedParams(1.25f));
-        hSpace(grid, 8);
-        grid.addView(statTile("متوسط النبض",
-            pulseCount > 0 ? String.valueOf(Math.round(sumPulse / pulseCount)) : "—",
-            pulseCount > 0 ? "نبضة/د" : "غير مسجل", theme.pulseColor), weightedParams(1f));
-        hSpace(grid, 8);
-        grid.addView(statTile("عدد القياسات", String.valueOf(count), "مسجل", theme.textPrimary), weightedParams(0.9f));
-        statsCard.addView(grid);
-    }
-
-    LinearLayout statTile(String label, String value, String unit, int valueColor) {
-        LinearLayout tile = column();
-        tile.setGravity(Gravity.CENTER);
-        tile.setPadding(dp(8), dp(10), dp(8), dp(10));
-        tile.setBackground(theme.glassSubCard(15f));
-
-        TextView lbl = muted(label, 11.2f);
+    LinearLayout metricSubTile(String label, String value, int accentColor) {
+        LiquidGlassComponents.LiquidGlassCard tile =
+            new LiquidGlassComponents.LiquidGlassCard(this, engine)
+                .surface(LiquidGlassEngine.SurfaceKind.FROSTED)
+                .radius(15f);
+        tile.setPadding(dp(10f), dp(8f), dp(10f), dp(10f));
+        LinearLayout box = column();
+        box.setGravity(Gravity.CENTER);
+        TextView lbl = muted(label, 11f);
         lbl.setGravity(Gravity.CENTER);
-        tile.addView(lbl);
-
-        space(tile, 3);
-
-        TextView val = text(value, 18.5f, true);
-        val.setTextColor(valueColor);
+        box.addView(lbl);
+        space(box, 2f);
+        TextView val = text(value, 20f, true);
+        val.setTextColor(accentColor);
         val.setGravity(Gravity.CENTER);
-        tile.addView(val);
-
-        TextView u = muted(unit, 10.5f);
-        u.setGravity(Gravity.CENTER);
-        tile.addView(u);
-        return tile;
+        box.addView(val);
+        tile.addView(box, new FrameLayout.LayoutParams(-1, -2));
+        return wrapInContainer(tile);
     }
 
-    void addTrendChartCard(List<Reading> readingsNewestFirst) {
-        int limit = Math.min(12, readingsNewestFirst.size());
-        ArrayList<int[]> pts = new ArrayList<>();
-        for (int i = limit - 1; i >= 0; i--) {
-            Reading r = readingsNewestFirst.get(i);
-            pts.add(new int[]{(int) Math.round(r.avgSys()), (int) Math.round(r.avgDia())});
+    LinearLayout wrapInContainer(View child) {
+        LinearLayout wrap = column();
+        wrap.addView(child, new LinearLayout.LayoutParams(-1, -2));
+        return wrap;
+    }
+
+    void renderEmptyUsersOnboarding() {
+        LiquidGlassComponents.LiquidGlassCard card = glassCard(24f);
+        card.floating(true);
+        LinearLayout box = innerBox(card);
+        box.addView(text("مرحبًا بك في دفتر ضغط الدم", 19f, true));
+        space(box, 6f);
+        box.addView(muted("أنشئ ملفك الشخصي الأول للبدء بتسجيل قياسات الضغط والرسوم البيانية وتقارير PDF.", 13.5f));
+        space(box, 14f);
+
+        LiquidGlassComponents.LiquidGlassInput nameInput =
+            new LiquidGlassComponents.LiquidGlassInput(
+                this, engine, "اسم المستخدم", "مثال: أحمد، والدتي...",
+                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_WORDS);
+        box.addView(nameInput);
+        space(box, 14f);
+
+        LiquidGlassComponents.LiquidGlassButton start =
+            glassButton("إنشاء الملف والبدء", LiquidGlassComponents.IconKind.CHECK, true, engine.accent);
+        start.setOnClickListener(v -> {
+            String n = nameInput.text();
+            if (n.isEmpty()) {
+                nameInput.shake();
+                toast("يرجى كتابة الاسم");
+                return;
+            }
+            long newId = db.addUser(n);
+            setActiveUser((int) newId, n);
+        });
+        box.addView(start, new LinearLayout.LayoutParams(-1, dp(44f)));
+    }
+
+    // ==================== 2. ADD MEASUREMENT SCREEN ====================
+
+    void renderAddScreen() {
+        addTopHeader("إضافة قياس جديد" + (activeUserName.isEmpty() ? "" : " • " + activeUserName), true);
+
+        if (activeUserId == -1) {
+            renderEmptyUsersOnboarding();
+            return;
         }
 
-        LinearLayout chartCard = card(22f);
-        LinearLayout head = row();
-        head.addView(text("اتجاه القياسات", 16.5f, true), weightedParams(1f));
-        head.addView(muted("آخر " + limit + " قراءة", 12f));
-        chartCard.addView(head);
-        space(chartCard, 8);
+        // Smart OCR Camera Card
+        LiquidGlassComponents.LiquidGlassCard ocrCard = glassCard(20f);
+        LinearLayout oc = innerBox(ocrCard);
+        LinearLayout ocRow = row();
+        LinearLayout ocText = column();
+        ocText.addView(text("القياس الذكي بالكاميرا", 15f, true));
+        ocText.addView(muted("التقط صورة لشاشة جهاز الضغط لاستخراج الأرقام تلقائيًا.", 12f));
+        ocRow.addView(ocText, weighted(1f));
+        hSpace(ocRow, 10f);
+        LiquidGlassComponents.LiquidGlassButton scanBtn =
+            glassButton("مسح", LiquidGlassComponents.IconKind.CAMERA, true, engine.accent);
+        scanBtn.setOnClickListener(v -> chooseMeasurementImage());
+        ocRow.addView(scanBtn, new LinearLayout.LayoutParams(-2, dp(42f)));
+        oc.addView(ocRow);
 
-        LinearLayout legend = row();
-        legend.addView(tagPill("● الانقباضي SYS", theme.sysColor));
-        hSpace(legend, 8);
-        legend.addView(tagPill("● الانبساطي DIA", theme.diaColor));
-        chartCard.addView(legend);
-        space(chartCard, 6);
+        // Main Frosted Form Card
+        LiquidGlassComponents.LiquidGlassCard formCard = glassCard(22f);
+        LinearLayout form = innerBox(formCard);
 
-        GlassTheme.BpTrendChartView chart = new GlassTheme.BpTrendChartView(this, theme, pts);
-        chartCard.addView(chart, new LinearLayout.LayoutParams(-1, dp(156)));
-    }
+        form.addView(text("القراءة الأولى", 15f, true));
+        space(form, 6f);
 
-    void addNewMeasurementCard() {
-        LinearLayout form = card(22f);
-        form.addView(text("تسجيل قياس جديد", 19f, true));
-        space(form, 2);
-        form.addView(muted("أدخل قراءة الجهاز يدويًا أو التقط صورة لشاشة الجهاز.", 13f));
-        space(form, 12);
+        LiquidGlassComponents.LiquidGlassInput sys1 =
+            new LiquidGlassComponents.LiquidGlassInput(this, engine, "الانقباضي (SYS)", "مثال 120", InputType.TYPE_CLASS_NUMBER);
+        LiquidGlassComponents.LiquidGlassInput dia1 =
+            new LiquidGlassComponents.LiquidGlassInput(this, engine, "الانبساطي (DIA)", "مثال 80", InputType.TYPE_CLASS_NUMBER);
 
-        Button scan = glassButton("📷  القياس الذكي بالكاميرا", 1);
-        form.addView(scan, new LinearLayout.LayoutParams(-1, -2));
-        scan.setOnClickListener(v -> chooseMeasurementImage());
-
-        divider(form, 14, 10);
-
-        EditText sys1 = edit("SYS مثال 120", InputType.TYPE_CLASS_NUMBER);
-        EditText dia1 = edit("DIA مثال 80", InputType.TYPE_CLASS_NUMBER);
-        EditText sys2 = edit("SYS (اختياري)", InputType.TYPE_CLASS_NUMBER);
-        EditText dia2 = edit("DIA (اختياري)", InputType.TYPE_CLASS_NUMBER);
-        EditText pulse = edit("النبض (اختياري)", InputType.TYPE_CLASS_NUMBER);
-        EditText note = edit("ملاحظات (اختياري)", InputType.TYPE_CLASS_TEXT);
-
-        form.addView(text("القراءة الأولى", 14f, true));
-        space(form, 6);
         LinearLayout r1 = row();
-        r1.addView(labeledInput("الانقباضي SYS", sys1), weightedParams(1f));
-        hSpace(r1, 10);
-        r1.addView(labeledInput("الانبساطي DIA", dia1), weightedParams(1f));
+        r1.addView(sys1, weighted(1f));
+        hSpace(r1, 10f);
+        r1.addView(dia1, weighted(1f));
         form.addView(r1);
 
-        space(form, 12);
+        space(form, 14f);
+        form.addView(text("القراءة الثانية (اختيارية)", 15f, true));
+        space(form, 6f);
 
-        form.addView(text("القراءة الثانية (اختيارية)", 14f, true));
-        space(form, 6);
+        LiquidGlassComponents.LiquidGlassInput sys2 =
+            new LiquidGlassComponents.LiquidGlassInput(this, engine, "SYS اختياري", "—", InputType.TYPE_CLASS_NUMBER);
+        LiquidGlassComponents.LiquidGlassInput dia2 =
+            new LiquidGlassComponents.LiquidGlassInput(this, engine, "DIA اختياري", "—", InputType.TYPE_CLASS_NUMBER);
+
         LinearLayout r2 = row();
-        r2.addView(labeledInput("الانقباضي SYS", sys2), weightedParams(1f));
-        hSpace(r2, 10);
-        r2.addView(labeledInput("الانبساطي DIA", dia2), weightedParams(1f));
+        r2.addView(sys2, weighted(1f));
+        hSpace(r2, 10f);
+        r2.addView(dia2, weighted(1f));
         form.addView(r2);
 
-        space(form, 12);
+        space(form, 12f);
+        LiquidGlassComponents.LiquidGlassInput pulse =
+            new LiquidGlassComponents.LiquidGlassInput(this, engine, "معدل النبض (اختياري)", "نبضة / دقيقة — مثال 72", InputType.TYPE_CLASS_NUMBER);
+        form.addView(pulse);
 
-        form.addView(labeledInput("النبض (نبضة / دقيقة)", pulse), new LinearLayout.LayoutParams(-1, -2));
-        space(form, 10);
-
-        // Glass period selector chips
-        form.addView(text("فترة القياس", 14f, true));
-        space(form, 6);
+        space(form, 12f);
+        form.addView(text("فترة القياس", 13.5f, true));
+        space(form, 6f);
         final String[] periods = {"صباحًا", "مساءً", "وقت آخر"};
-        final int[] selectedPeriod = {0};
-        final Button[] periodBtns = new Button[periods.length];
-        LinearLayout periodRow = row();
-        for (int i = 0; i < periods.length; i++) {
-            final int idx = i;
-            Button chip = new Button(this);
-            chip.setText(periods[i]);
-            chip.setTextSize(13f);
-            chip.setTypeface(null, Typeface.BOLD);
-            chip.setAllCaps(false);
-            chip.setStateListAnimator(null);
-            chip.setMinHeight(dp(40));
-            chip.setPadding(dp(8), dp(6), dp(8), dp(6));
-            periodBtns[i] = chip;
-            chip.setOnClickListener(v -> {
-                selectedPeriod[0] = idx;
-                refreshPeriodChips(periodBtns, idx);
-            });
-            periodRow.addView(chip, weightedParams(1f));
-            if (i < periods.length - 1) hSpace(periodRow, 8);
-        }
-        refreshPeriodChips(periodBtns, 0);
-        form.addView(periodRow);
+        LiquidGlassComponents.LiquidGlassTabs periodTabs =
+            new LiquidGlassComponents.LiquidGlassTabs(this, engine, periods, 0);
+        form.addView(periodTabs, new LinearLayout.LayoutParams(-1, -2));
 
-        space(form, 10);
-        form.addView(labeledInput("ملاحظات", note), new LinearLayout.LayoutParams(-1, -2));
+        space(form, 12f);
+        LiquidGlassComponents.LiquidGlassInput note =
+            new LiquidGlassComponents.LiquidGlassInput(this, engine, "ملاحظات (اختياري)", "أعراض، دواء، راحة...", InputType.TYPE_CLASS_TEXT);
+        form.addView(note);
 
-        // Live calculated average glass banner
-        LinearLayout avgBox = subCard(form, 14f);
+        // Live Average & Status Preview Banner
+        space(form, 12f);
+        LiquidGlassComponents.LiquidGlassCard avgBox = subGlassBox(form, 16f);
         avgBox.setVisibility(View.GONE);
-        LinearLayout.LayoutParams avgLp = new LinearLayout.LayoutParams(-1, -2);
-        avgLp.setMargins(0, dp(12), 0, 0);
-        avgBox.setLayoutParams(avgLp);
-
         LinearLayout avgRow = row();
-        TextView avgText = text("", 15f, true);
-        avgText.setTextColor(theme.accent);
-        avgRow.addView(avgText, weightedParams(1f));
-        LinearLayout avgBadgeSlot = row();
-        avgRow.addView(avgBadgeSlot);
-        avgBox.addView(avgRow);
+        TextView avgText = text("", 14.5f, true);
+        avgText.setTextColor(engine.accent);
+        avgRow.addView(avgText, weighted(1f));
+        LinearLayout badgeSlot = row();
+        avgRow.addView(badgeSlot);
+        avgBox.addView(avgRow, new FrameLayout.LayoutParams(-1, -2));
 
-        TextWatcherHelper watcher = new TextWatcherHelper(sys1, dia1, sys2, dia2, avgBox, avgText, avgBadgeSlot);
+        TextWatcherHelper watcher = new TextWatcherHelper(
+            sys1.editText, dia1.editText, sys2.editText, dia2.editText, avgBox, avgText, badgeSlot);
         watcher.attach();
 
-        space(form, 14);
-
-        Button save = glassButton("✓  حفظ القياس", 1);
-        form.addView(save, new LinearLayout.LayoutParams(-1, -2));
-
-        save.setOnClickListener(v -> {
+        space(form, 16f);
+        LinearLayout btnRow = row();
+        LiquidGlassComponents.LiquidGlassButton saveBtn =
+            glassButton("حفظ القياس", LiquidGlassComponents.IconKind.CHECK, true, engine.accent);
+        saveBtn.setOnClickListener(v -> {
             try {
-                String aText = normalizeDigits(sys1.getText().toString().trim());
-                String bText = normalizeDigits(dia1.getText().toString().trim());
-                String cText = normalizeDigits(sys2.getText().toString().trim());
-                String dText = normalizeDigits(dia2.getText().toString().trim());
+                String aText = normalizeDigits(sys1.text());
+                String bText = normalizeDigits(dia1.text());
+                String cText = normalizeDigits(sys2.text());
+                String dText = normalizeDigits(dia2.text());
 
                 if (aText.isEmpty() || bText.isEmpty()) {
+                    if (aText.isEmpty()) sys1.shake();
+                    if (bText.isEmpty()) dia1.shake();
                     toast("أدخل القراءة الأولى");
                     return;
                 }
@@ -950,6 +915,8 @@ public class MainActivity extends Activity {
 
                 if (!cText.isEmpty() || !dText.isEmpty()) {
                     if (cText.isEmpty() || dText.isEmpty()) {
+                        if (cText.isEmpty()) sys2.shake();
+                        if (dText.isEmpty()) dia2.shake();
                         toast("أكمل القراءة الثانية أو اتركها فارغة");
                         return;
                     }
@@ -958,151 +925,701 @@ public class MainActivity extends Activity {
                 }
 
                 if (!valid(a, b) || (c != null && !valid(c, d))) {
+                    sys1.shake();
+                    dia1.shake();
                     toast("تحقق من قيم الضغط المدخلة");
                     return;
                 }
 
                 Integer p = null;
-                String pt = normalizeDigits(pulse.getText().toString().trim());
+                String pt = normalizeDigits(pulse.text());
                 if (!pt.isEmpty()) {
                     p = Integer.parseInt(pt);
                     if (p < 20 || p > 250) {
+                        pulse.shake();
                         toast("تحقق من قيمة النبض");
                         return;
                     }
                 }
 
                 db.addMeasure(activeUserId, a, b, c, d, p,
-                    periods[selectedPeriod[0]],
-                    note.getText().toString().trim());
+                    periods[periodTabs.getSelectedIndex()],
+                    note.text());
 
                 toast("تم حفظ القياس بنجاح");
-                showProfile();
+                navigateTo(lastMainTab);
             } catch (Exception ex) {
                 toast("يرجى التأكد من إدخال الأرقام بصورة صحيحة");
             }
         });
+        btnRow.addView(saveBtn, weighted(1.5f));
+
+        hSpace(btnRow, 8f);
+
+        LiquidGlassComponents.LiquidGlassButton cancelBtn =
+            glassButton("إلغاء", null, false, engine.textPrimary);
+        cancelBtn.setOnClickListener(v -> navigateTo(lastMainTab));
+        btnRow.addView(cancelBtn, weighted(0.9f));
+
+        form.addView(btnRow);
     }
 
-    LinearLayout labeledInput(String label, EditText input) {
-        LinearLayout box = column();
-        TextView lbl = muted(label, 11.5f);
-        lbl.setPadding(dp(4), 0, dp(4), dp(3));
-        box.addView(lbl);
-        box.addView(input, new LinearLayout.LayoutParams(-1, -2));
-        return box;
-    }
+    // ==================== 3. HISTORY SCREEN ====================
 
-    void refreshPeriodChips(Button[] buttons, int selectedIdx) {
-        for (int i = 0; i < buttons.length; i++) {
-            boolean sel = i == selectedIdx;
-            buttons[i].setBackground(theme.glassAccentChip(sel, 13f));
-            buttons[i].setTextColor(sel ? theme.textOnAccent : theme.textPrimary);
+    void renderHistoryScreen() {
+        addTopHeader("سجل القراءات • " + (activeUserName.isEmpty() ? "—" : activeUserName), false);
+
+        if (activeUserId == -1) {
+            renderEmptyUsersOnboarding();
+            return;
+        }
+
+        LinearLayout actionRow = row();
+        LinearLayout.LayoutParams arp = new LinearLayout.LayoutParams(-1, -2);
+        arp.setMargins(0, dp(2f), 0, dp(8f));
+        LiquidGlassComponents.LiquidGlassButton addBtn =
+            glassButton("إضافة قراءة", LiquidGlassComponents.IconKind.PLUS, true, engine.accent);
+        addBtn.setOnClickListener(v -> navigateTo(SCREEN_ADD));
+        actionRow.addView(addBtn, weighted(1.2f));
+        hSpace(actionRow, 8f);
+        LiquidGlassComponents.LiquidGlassButton pdfBtn =
+            glassButton("تقرير PDF", LiquidGlassComponents.IconKind.PDF, false, engine.accent);
+        pdfBtn.setOnClickListener(v -> navigateTo(SCREEN_PDF));
+        actionRow.addView(pdfBtn, weighted(1f));
+        root.addView(actionRow, arp);
+
+        final String[] filterLabels = {"الكل", "صباحًا", "مساءً", "وقت آخر"};
+        LiquidGlassComponents.LiquidGlassTabs filterTabs =
+            new LiquidGlassComponents.LiquidGlassTabs(this, engine, filterLabels, historyPeriodFilter);
+        filterTabs.setOnOptionSelectedListener(idx -> {
+            historyPeriodFilter = idx;
+            renderCurrentScreen();
+        });
+        LinearLayout.LayoutParams ftp = new LinearLayout.LayoutParams(-1, -2);
+        ftp.setMargins(0, 0, 0, dp(8f));
+        root.addView(filterTabs, ftp);
+
+        ArrayList<Reading> allReadings = loadReadings(activeUserId);
+        ArrayList<Reading> filtered = new ArrayList<>();
+        for (Reading r : allReadings) {
+            if (historyPeriodFilter == 0 || filterLabels[historyPeriodFilter].equals(r.period)) {
+                filtered.add(r);
+            }
+        }
+
+        sectionTitle("القراءات المحفوظة", filtered.isEmpty() ? "" : filtered.size() + " قراءة");
+
+        if (filtered.isEmpty()) {
+            LiquidGlassComponents.LiquidGlassCard emptyCard = glassCard(20f);
+            LinearLayout empty = innerBox(emptyCard);
+            TextView t = text("لا توجد قياسات مطابقة", 15.5f, true);
+            t.setGravity(Gravity.CENTER);
+            empty.addView(t);
+            space(empty, 4f);
+            TextView sub = muted("اضغط على «إضافة قراءة» لتسجيل قراءة جديدة.", 12.5f);
+            sub.setGravity(Gravity.CENTER);
+            empty.addView(sub);
+            return;
+        }
+
+        for (Reading r : filtered) {
+            addHistoryCard(r);
         }
     }
 
-    void addReadingCard(Reading r) {
-        LinearLayout item = card(20f);
+    void addHistoryCard(Reading r) {
+        LiquidGlassComponents.LiquidGlassCard itemCard = glassCard(20f);
+        itemCard.setClickable(true);
+        itemCard.setOnClickListener(v -> showReadingDetailsDialog(r));
+
+        LinearLayout item = innerBox(itemCard);
+        int dispSys = (int) Math.round(r.avgSys());
+        int dispDia = (int) Math.round(r.avgDia());
+        LiquidGlassEngine.BpStatus status = engine.classify(dispSys, dispDia);
+
+        // Top meta: date + period + status badge
+        LinearLayout head = row();
+        LinearLayout meta = column();
+        meta.addView(text(ltr(r.created), 13f, true));
+        if (!r.period.isEmpty()) meta.addView(muted(r.period, 11.5f));
+        head.addView(meta, weighted(1f));
+        head.addView(statusBadge(status));
+        item.addView(head);
+
+        space(item, 8f);
+
+        // Value row + pulse badge
+        LinearLayout valRow = row();
+        TextView val = text(ltr(dispSys + " / " + dispDia), 24f, true);
+        val.setTextColor(engine.accent);
+        valRow.addView(val);
+        hSpace(valRow, 5f);
+        TextView unit = muted("mmHg", 12f);
+        unit.setPadding(0, dp(5f), 0, 0);
+        valRow.addView(unit);
+
+        View spacer = new View(this);
+        valRow.addView(spacer, weighted(1f));
+
+        if (r.pulse != null) {
+            valRow.addView(infoBadge("♥ " + r.pulse + " نبضة/د", engine.pulseColor));
+        }
+        item.addView(valRow);
+
+        if (r.sys2 != null && r.dia2 != null) {
+            space(item, 6f);
+            item.addView(muted("القراءتان: " + ltr(r.sys1 + "/" + r.dia1 + "  •  " + r.sys2 + "/" + r.dia2), 11.5f));
+        }
+
+        if (!r.note.isEmpty()) {
+            space(item, 6f);
+            item.addView(muted("ملاحظة: " + r.note, 12f));
+        }
+    }
+
+    void showReadingDetailsDialog(Reading r) {
+        LinearLayout layout = column();
+        layout.setPadding(dp(20f), dp(14f), dp(20f), dp(10f));
 
         int dispSys = (int) Math.round(r.avgSys());
         int dispDia = (int) Math.round(r.avgDia());
-        GlassTheme.BpStatus status = theme.classify(dispSys, dispDia);
+        LiquidGlassEngine.BpStatus status = engine.classify(dispSys, dispDia);
 
-        // Top row: date + period + BP status pill
         LinearLayout head = row();
-        LinearLayout meta = column();
-        meta.addView(text(ltr(r.created), 13.5f, true));
-        if (r.period != null && !r.period.isEmpty()) {
-            meta.addView(muted(r.period, 12f));
-        }
-        head.addView(meta, weightedParams(1f));
-        head.addView(statusPill(status));
-        item.addView(head);
+        head.addView(text(ltr(dispSys + " / " + dispDia + " mmHg"), 22f, true), weighted(1f));
+        head.addView(statusBadge(status));
+        layout.addView(head);
+        space(layout, 8f);
 
-        space(item, 8);
-
-        // Main reading value row
-        LinearLayout valRow = row();
-        String mainReading = r.sys1 + " / " + r.dia1;
+        layout.addView(muted("التاريخ والوقت: " + ltr(r.created), 13f));
+        if (!r.period.isEmpty()) layout.addView(muted("الفترة: " + r.period, 13f));
+        layout.addView(muted("القراءة الأولى: " + ltr(r.sys1 + " / " + r.dia1 + " mmHg"), 13f));
         if (r.sys2 != null && r.dia2 != null) {
-            mainReading = dispSys + " / " + dispDia;
+            layout.addView(muted("القراءة الثانية: " + ltr(r.sys2 + " / " + r.dia2 + " mmHg"), 13f));
+            layout.addView(muted("متوسط القراءتين: " + ltr(dispSys + " / " + dispDia + " mmHg"), 13f));
         }
-        TextView val = text(ltr(mainReading), 26f, true);
-        val.setTextColor(theme.accent);
-        valRow.addView(val);
-
-        hSpace(valRow, 6);
-
-        TextView unit = muted("mmHg", 13f);
-        unit.setPadding(0, dp(6), 0, 0);
-        valRow.addView(unit);
-        item.addView(valRow);
-
-        // Sub-pills: both readings (if two) + pulse
-        LinearLayout chipsRow = row();
-        LinearLayout.LayoutParams crp = new LinearLayout.LayoutParams(-1, -2);
-        crp.setMargins(0, dp(6), 0, 0);
-        boolean hasChip = false;
-
-        if (r.sys2 != null && r.dia2 != null) {
-            chipsRow.addView(tagPill(
-                "القراءتان: " + ltr(r.sys1 + "/" + r.dia1 + "  |  " + r.sys2 + "/" + r.dia2),
-                theme.accent));
-            hasChip = true;
-        }
-        if (r.pulse != null) {
-            if (hasChip) hSpace(chipsRow, 8);
-            chipsRow.addView(tagPill("♥  " + r.pulse + " نبضة/د", theme.pulseColor));
-            hasChip = true;
-        }
-        if (hasChip) {
-            item.addView(chipsRow, crp);
+        layout.addView(muted("النبض: " + (r.pulse == null ? "غير مسجل" : r.pulse + " نبضة/دقيقة"), 13f));
+        if (!r.note.isEmpty()) {
+            space(layout, 6f);
+            layout.addView(muted("ملاحظات: " + r.note, 13f));
         }
 
-        if (r.note != null && !r.note.isEmpty()) {
-            space(item, 8);
-            LinearLayout noteBox = subCard(item, 12f);
-            noteBox.addView(muted("📝  " + r.note, 12.5f));
-        }
-
-        divider(item, 12, 10);
-
-        LinearLayout actions = row();
-        Button edit = glassButton("✏️  تعديل", 0);
         String pulseStr = r.pulse == null ? "غير مسجل" : String.valueOf(r.pulse);
-        edit.setOnClickListener(v -> editMeasureDialog(
-            r.id, r.sys1, r.dia1, r.sys2, r.dia2, pulseStr, r.period, r.note));
-        actions.addView(edit, weightedParams(1f));
 
-        hSpace(actions, 10);
-
-        Button delete = glassButton("حذف", 2);
-        delete.setOnClickListener(v -> {
-            AlertDialog dlg = themedDialogBuilder()
-                .setTitle("حذف القياس")
-                .setMessage("هل تريد حذف هذا القياس نهائيًا؟")
-                .setNegativeButton("إلغاء", null)
-                .setPositiveButton("حذف", (dd, w) -> {
-                    db.deleteMeasure(r.id);
-                    showProfile();
-                })
-                .create();
-            dlg.show();
-            styleDialog(dlg);
-        });
-        actions.addView(delete, weightedParams(0.8f));
-
-        item.addView(actions);
+        AlertDialog dlg = themedDialogBuilder()
+            .setTitle("تفاصيل القياس")
+            .setView(layout)
+            .setNeutralButton("حذف", (d, w) -> confirmDeleteReading(r.id))
+            .setNegativeButton("إغلاق", null)
+            .setPositiveButton("تعديل", (d, w) ->
+                editMeasureDialog(r.id, r.sys1, r.dia1, r.sys2, r.dia2, pulseStr, r.period, r.note))
+            .create();
+        dlg.show();
+        styleDialog(dlg, true);
     }
 
-    // ==================== CAMERA & OCR ====================
+    void confirmDeleteReading(int id) {
+        AlertDialog dlg = themedDialogBuilder()
+            .setTitle("حذف القياس")
+            .setMessage("هل تريد حذف هذا القياس نهائيًا؟")
+            .setNegativeButton("إلغاء", null)
+            .setPositiveButton("حذف", (d, w) -> {
+                db.deleteMeasure(id);
+                toast("تم حذف القياس");
+                renderCurrentScreen();
+            })
+            .create();
+        dlg.show();
+        styleDialog(dlg, false);
+    }
+
+    // ==================== 4. CHARTS & STATISTICS SCREEN ====================
+
+    void renderStatsScreen() {
+        addTopHeader("الإحصائيات والرسوم البيانية", false);
+
+        if (activeUserId == -1) {
+            renderEmptyUsersOnboarding();
+            return;
+        }
+
+        final String[] ranges = {"أسبوع (7 أيام)", "شهر (30 يوم)", "الكل"};
+        LiquidGlassComponents.LiquidGlassTabs rangeTabs =
+            new LiquidGlassComponents.LiquidGlassTabs(this, engine, ranges, statsRangeFilter);
+        rangeTabs.setOnOptionSelectedListener(idx -> {
+            statsRangeFilter = idx;
+            renderCurrentScreen();
+        });
+        LinearLayout.LayoutParams rtp = new LinearLayout.LayoutParams(-1, -2);
+        rtp.setMargins(0, dp(2f), 0, dp(8f));
+        root.addView(rangeTabs, rtp);
+
+        ArrayList<Reading> allReadings = loadReadings(activeUserId);
+        ArrayList<Reading> ranged = filterReadingsByRange(allReadings, statsRangeFilter);
+
+        if (ranged.isEmpty()) {
+            LiquidGlassComponents.LiquidGlassCard emptyCard = glassCard(20f);
+            LinearLayout empty = innerBox(emptyCard);
+            TextView t = text("لا توجد قياسات في هذا النطاق", 16f, true);
+            t.setGravity(Gravity.CENTER);
+            empty.addView(t);
+            space(empty, 4f);
+            TextView sub = muted("اختر نطاقًا أوسع أو أضف قياسًا جديدًا لعرض الإحصائيات.", 12.5f);
+            sub.setGravity(Gravity.CENTER);
+            empty.addView(sub);
+            return;
+        }
+
+        int count = ranged.size();
+        double sumSys = 0, sumDia = 0, sumPulse = 0;
+        int pulseCount = 0;
+        int maxSys = 0, minSys = 999, maxDia = 0, minDia = 999;
+        int normalCnt = 0, elevatedCnt = 0, lowCnt = 0;
+
+        for (Reading r : ranged) {
+            int s = (int) Math.round(r.avgSys());
+            int d = (int) Math.round(r.avgDia());
+            sumSys += r.avgSys();
+            sumDia += r.avgDia();
+            maxSys = Math.max(maxSys, s);
+            minSys = Math.min(minSys, s);
+            maxDia = Math.max(maxDia, d);
+            minDia = Math.min(minDia, d);
+            if (r.pulse != null) {
+                sumPulse += r.pulse;
+                pulseCount++;
+            }
+            if (s < 90 || d < 60) lowCnt++;
+            else if (s < 120 && d < 80) normalCnt++;
+            else elevatedCnt++;
+        }
+
+        int avgSys = (int) Math.round(sumSys / count);
+        int avgDia = (int) Math.round(sumDia / count);
+        LiquidGlassEngine.BpStatus avgStatus = engine.classify(avgSys, avgDia);
+
+        // Transparent statistical overview card
+        LiquidGlassComponents.LiquidGlassCard statsCard = glassCard(22f);
+        LinearLayout sc = innerBox(statsCard);
+        LinearLayout sh = row();
+        sh.addView(text("ملخص الفترة", 15.5f, true), weighted(1f));
+        sh.addView(statusBadge(avgStatus));
+        sc.addView(sh);
+        space(sc, 10f);
+
+        LinearLayout grid1 = row();
+        grid1.addView(metricSubTile("متوسط الضغط", ltr(avgSys + "/" + avgDia), engine.accent), weighted(1f));
+        hSpace(grid1, 8f);
+        grid1.addView(metricSubTile("متوسط النبض",
+            pulseCount > 0 ? Math.round(sumPulse / pulseCount) + " bpm" : "—", engine.pulseColor), weighted(1f));
+        sc.addView(grid1);
+
+        space(sc, 8f);
+        LinearLayout grid2 = row();
+        grid2.addView(metricSubTile("أعلى قراءة", ltr(maxSys + "/" + maxDia), engine.sysColor), weighted(1f));
+        hSpace(grid2, 8f);
+        grid2.addView(metricSubTile("أدنى قراءة", ltr(minSys + "/" + minDia), engine.diaColor), weighted(1f));
+        hSpace(grid2, 8f);
+        grid2.addView(metricSubTile("العدد", String.valueOf(count), engine.textPrimary), weighted(0.8f));
+        sc.addView(grid2);
+
+        space(sc, 10f);
+        LinearLayout distRow = row();
+        distRow.addView(infoBadge("طبيعي: " + normalCnt, Color.rgb(16, 185, 129)), weighted(1f));
+        hSpace(distRow, 6f);
+        distRow.addView(infoBadge("مرتفع: " + elevatedCnt, Color.rgb(234, 88, 12)), weighted(1f));
+        hSpace(distRow, 6f);
+        distRow.addView(infoBadge("منخفض: " + lowCnt, Color.rgb(2, 132, 199)), weighted(1f));
+        sc.addView(distRow);
+
+        // Trend chart card
+        if (ranged.size() >= 2) {
+            LiquidGlassComponents.LiquidGlassCard chartCard = glassCard(22f);
+            LinearLayout cc = innerBox(chartCard);
+            LinearLayout ch = row();
+            ch.addView(text("تطور ضغط الدم", 15.5f, true), weighted(1f));
+            ch.addView(muted("اسحب أو اضغط للمعاينة", 11.5f));
+            cc.addView(ch);
+            space(cc, 6f);
+
+            LinearLayout legend = row();
+            legend.addView(infoBadge("● الانقباضي SYS", engine.sysColor));
+            hSpace(legend, 8f);
+            legend.addView(infoBadge("● الانبساطي DIA", engine.diaColor));
+            cc.addView(legend);
+            space(cc, 6f);
+
+            List<LiquidGlassComponents.ChartPoint> pts = buildChartPoints(allReadings, statsRangeFilter, 30);
+            LiquidGlassComponents.LiquidBpChartView chart =
+                new LiquidGlassComponents.LiquidBpChartView(this, engine, pts);
+            cc.addView(chart, new LinearLayout.LayoutParams(-1, dp(215f)));
+        } else {
+            LiquidGlassComponents.LiquidGlassCard hintCard = glassCard(20f);
+            LinearLayout hc = innerBox(hintCard);
+            hc.addView(muted("أضف قراءتين على الأقل في هذا النطاق لعرض المنحنى البياني.", 13f));
+        }
+    }
+
+    ArrayList<Reading> filterReadingsByRange(List<Reading> readings, int rangeIdx) {
+        if (rangeIdx == 2) return new ArrayList<>(readings); // الكل
+        long days = rangeIdx == 0 ? 7L : 30L;
+        long cutoff = System.currentTimeMillis() - days * 24L * 60L * 60L * 1000L;
+        SimpleDateFormat fmt = new SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US);
+        ArrayList<Reading> out = new ArrayList<>();
+        for (Reading r : readings) {
+            try {
+                Date d = fmt.parse(r.created);
+                if (d != null && d.getTime() >= cutoff) {
+                    out.add(r);
+                }
+            } catch (ParseException ignored) {
+                out.add(r);
+            }
+        }
+        return out;
+    }
+
+    List<LiquidGlassComponents.ChartPoint> buildChartPoints(List<Reading> newestFirst, int rangeIdx, int maxPoints) {
+        ArrayList<Reading> ranged = filterReadingsByRange(newestFirst, rangeIdx);
+        int take = Math.min(maxPoints, ranged.size());
+        ArrayList<LiquidGlassComponents.ChartPoint> pts = new ArrayList<>(take);
+        for (int i = take - 1; i >= 0; i--) {
+            Reading r = ranged.get(i);
+            String shortDate = r.created != null && r.created.length() >= 10
+                ? r.created.substring(5, 10)
+                : (r.created == null ? "" : r.created);
+            pts.add(new LiquidGlassComponents.ChartPoint(
+                (int) Math.round(r.avgSys()),
+                (int) Math.round(r.avgDia()),
+                r.pulse,
+                shortDate));
+        }
+        return pts;
+    }
+
+    // ==================== 5. PDF REPORT SCREEN ====================
+
+    void renderPdfScreen() {
+        addTopHeader("تقرير PDF الطبي • " + (activeUserName.isEmpty() ? "—" : activeUserName), true);
+
+        if (activeUserId == -1) {
+            renderEmptyUsersOnboarding();
+            return;
+        }
+
+        ArrayList<Reading> readings = loadReadings(activeUserId);
+
+        LiquidGlassComponents.LiquidGlassCard summaryCard = glassCard(22f);
+        LinearLayout sc = innerBox(summaryCard);
+        sc.addView(text("ملخص التقرير الجاهز للتصدير", 16f, true));
+        space(sc, 4f);
+        sc.addView(muted("سيتم إنشاء ملف PDF باللغة العربية يتضمن كافة القياسات المسجلة والإحصائيات.", 12.8f));
+        space(sc, 12f);
+
+        if (readings.isEmpty()) {
+            TextView empty = muted("لا توجد قياسات لتضمينها في التقرير بعد.", 13.5f);
+            sc.addView(empty);
+            return;
+        }
+
+        int count = readings.size();
+        double sumSys = 0, sumDia = 0, sumPulse = 0;
+        int pulseCount = 0;
+        for (Reading r : readings) {
+            sumSys += r.avgSys();
+            sumDia += r.avgDia();
+            if (r.pulse != null) {
+                sumPulse += r.pulse;
+                pulseCount++;
+            }
+        }
+
+        LinearLayout row1 = row();
+        row1.addView(metricSubTile("عدد القياسات", String.valueOf(count), engine.textPrimary), weighted(1f));
+        hSpace(row1, 8f);
+        row1.addView(metricSubTile("متوسط الضغط",
+            ltr(Math.round(sumSys / count) + "/" + Math.round(sumDia / count)), engine.accent), weighted(1.2f));
+        hSpace(row1, 8f);
+        row1.addView(metricSubTile("متوسط النبض",
+            pulseCount > 0 ? String.valueOf(Math.round(sumPulse / pulseCount)) : "—", engine.pulseColor), weighted(1f));
+        sc.addView(row1);
+
+        space(sc, 14f);
+        LiquidGlassComponents.LiquidGlassButton exportBtn =
+            glassButton("إنشاء وحفظ تقرير PDF", LiquidGlassComponents.IconKind.PDF, true, engine.accent);
+        exportBtn.setOnClickListener(v -> exportPdf());
+        sc.addView(exportBtn, new LinearLayout.LayoutParams(-1, dp(46f)));
+
+        // Frosted preview of the report text
+        LiquidGlassComponents.LiquidGlassCard previewCard = glassCard(20f);
+        LinearLayout pc = innerBox(previewCard);
+        pc.addView(text("معاينة محتوى التقرير", 14.5f, true));
+        space(pc, 8f);
+        String previewBody = buildPdfReportText();
+        if (previewBody.length() > 750) {
+            previewBody = previewBody.substring(0, 750) + "\n...";
+        }
+        TextView previewTv = muted(previewBody, 12f);
+        pc.addView(previewTv);
+    }
+
+    // ==================== 6. SETTINGS SCREEN ====================
+
+    void renderSettingsScreen() {
+        addTopHeader("الإعدادات والمستخدمون", false);
+
+        // Theme & Visual Effects Card
+        LiquidGlassComponents.LiquidGlassCard appearanceCard = glassCard(22f);
+        LinearLayout ac = innerBox(appearanceCard);
+        ac.addView(text("المظهر والتصميم الزجاجي", 16f, true));
+        space(ac, 10f);
+
+        final String[] themes = {"الوضع الفاتح", "الوضع الداكن"};
+        LiquidGlassComponents.LiquidGlassTabs themeTabs =
+            new LiquidGlassComponents.LiquidGlassTabs(this, engine, themes, darkGlass ? 1 : 0);
+        themeTabs.setOnOptionSelectedListener(idx -> {
+            boolean wantDark = idx == 1;
+            if (wantDark != darkGlass) {
+                darkGlass = wantDark;
+                prefs.edit().putBoolean(KEY_DARK_GLASS, darkGlass).apply();
+                rebuildThemeShell();
+            }
+        });
+        ac.addView(themeTabs, new LinearLayout.LayoutParams(-1, -2));
+
+        divider(ac, 14f, 12f);
+
+        LinearLayout fxRow = row();
+        LinearLayout fxText = column();
+        fxText.addView(text("انكسار الزجاج والحركة الفائقة", 14f, true));
+        fxText.addView(muted("أوقفه لتوفير البطارية على الأجهزة الضعيفة.", 11.8f));
+        fxRow.addView(fxText, weighted(1f));
+        hSpace(fxRow, 10f);
+        LiquidGlassComponents.LiquidGlassSwitch fxSwitch =
+            new LiquidGlassComponents.LiquidGlassSwitch(this, engine, !reducedEffects);
+        fxSwitch.setOnCheckedChangeListener(checked -> {
+            reducedEffects = !checked;
+            prefs.edit().putBoolean(KEY_REDUCED_FX, reducedEffects).apply();
+            rebuildThemeShell();
+        });
+        fxRow.addView(fxSwitch);
+        ac.addView(fxRow);
+
+        // Users Management Card
+        LiquidGlassComponents.LiquidGlassCard usersCard = glassCard(22f);
+        LinearLayout uc = innerBox(usersCard);
+        LinearLayout uh = row();
+        uh.addView(text("ملفات المستخدمين", 16f, true), weighted(1f));
+        LiquidGlassComponents.LiquidGlassButton addUserBtn =
+            glassButton("مستخدم جديد", LiquidGlassComponents.IconKind.PLUS, true, engine.accent);
+        addUserBtn.setMinimumHeight(dp(38f));
+        addUserBtn.setOnClickListener(v -> addUserDialog());
+        uh.addView(addUserBtn, new LinearLayout.LayoutParams(-2, dp(38f)));
+        uc.addView(uh);
+        space(uc, 10f);
+
+        ArrayList<UserItem> users = loadUsers();
+        if (users.isEmpty()) {
+            uc.addView(muted("لا يوجد مستخدمون مسجلون بعد.", 13f));
+        } else {
+            for (int i = 0; i < users.size(); i++) {
+                UserItem u = users.get(i);
+                boolean isActive = u.id == activeUserId;
+
+                LiquidGlassComponents.LiquidGlassCard uRowCard = subGlassBox(uc, 16f);
+                if (isActive) {
+                    uRowCard.tint(engine.accent, engine.dark ? 0.22f : 0.12f);
+                }
+                LinearLayout uRow = row();
+                uRow.setClickable(true);
+                uRow.setOnClickListener(v -> setActiveUser(u.id, u.name));
+
+                TextView avatar = new TextView(this);
+                avatar.setText(initialLetter(u.name));
+                avatar.setTextSize(16f);
+                avatar.setTypeface(null, Typeface.BOLD);
+                avatar.setTextColor(Color.WHITE);
+                avatar.setGravity(Gravity.CENTER);
+                GradientDrawable avBg = new GradientDrawable();
+                avBg.setShape(GradientDrawable.OVAL);
+                avBg.setColor(engine.avatarColorFor(u.name));
+                avatar.setBackground(avBg);
+                uRow.addView(avatar, new LinearLayout.LayoutParams(dp(38f), dp(38f)));
+
+                hSpace(uRow, 10f);
+                LinearLayout uInfo = column();
+                uInfo.addView(text(u.name + (isActive ? "  (النشط)" : ""), 14.5f, true));
+                uInfo.addView(muted(u.count + " قياس", 11.5f));
+                uRow.addView(uInfo, weighted(1f));
+
+                if (!isActive) {
+                    LiquidGlassComponents.LiquidGlassButton switchBtn =
+                        glassButton("اختيار", null, false, engine.accent);
+                    switchBtn.setMinimumHeight(dp(34f));
+                    switchBtn.setOnClickListener(v -> setActiveUser(u.id, u.name));
+                    uRow.addView(switchBtn, new LinearLayout.LayoutParams(-2, dp(34f)));
+                    hSpace(uRow, 6f);
+                }
+
+                LiquidGlassComponents.LiquidGlassButton delBtn =
+                    iconButton(LiquidGlassComponents.IconKind.TRASH, engine.dangerText);
+                delBtn.setMinimumHeight(dp(34f));
+                delBtn.setOnClickListener(v -> confirmDeleteUser(u));
+                uRow.addView(delBtn, new LinearLayout.LayoutParams(dp(36f), dp(34f)));
+
+                uRowCard.addView(uRow, new FrameLayout.LayoutParams(-1, -2));
+                if (i < users.size() - 1) space(uc, 8f);
+            }
+        }
+
+        // About & Medical Disclaimer Card
+        LiquidGlassComponents.LiquidGlassCard aboutCard = glassCard(20f);
+        LinearLayout ab = innerBox(aboutCard);
+        ab.addView(text("عن التطبيق", 15f, true));
+        space(ab, 4f);
+        ab.addView(muted("دفتر ضغط الدم • الإصدار 1.3.0 (Liquid Glass UI)", 12.5f));
+        space(ab, 4f);
+        ab.addView(muted(
+            "تطبيق محلي يحفظ قياساتك على هاتفك باستخدام SQLite دون اتصال بالإنترنت. " +
+                "النتائج والتصنيفات للمتابعة الشخصية فقط ولا تُعد تشخيصًا طبيًا.",
+            12f));
+    }
+
+    // ==================== USER DIALOGS ====================
+
+    void showUserSwitcherDialog() {
+        ArrayList<UserItem> users = loadUsers();
+        LinearLayout box = column();
+        box.setPadding(dp(18f), dp(10f), dp(18f), dp(6f));
+
+        final AlertDialog[] holder = new AlertDialog[1];
+        for (int i = 0; i < users.size(); i++) {
+            UserItem u = users.get(i);
+            boolean sel = u.id == activeUserId;
+            LiquidGlassComponents.LiquidGlassButton btn = glassButton(
+                u.name + " (" + u.count + ")",
+                sel ? LiquidGlassComponents.IconKind.CHECK : LiquidGlassComponents.IconKind.USER,
+                sel, engine.accent);
+            btn.setOnClickListener(v -> {
+                if (holder[0] != null) holder[0].dismiss();
+                setActiveUser(u.id, u.name);
+            });
+            box.addView(btn, new LinearLayout.LayoutParams(-1, dp(44f)));
+            space(box, 6f);
+        }
+
+        AlertDialog dlg = themedDialogBuilder()
+            .setTitle("اختيار المستخدم")
+            .setView(box)
+            .setNeutralButton("＋ مستخدم جديد", (d, w) -> addUserDialog())
+            .setNegativeButton("إغلاق", null)
+            .create();
+        holder[0] = dlg;
+        dlg.show();
+        styleDialog(dlg, false);
+    }
+
+    void addUserDialog() {
+        LinearLayout container = column();
+        container.setPadding(dp(20f), dp(12f), dp(20f), dp(8f));
+        LiquidGlassComponents.LiquidGlassInput nameInput =
+            new LiquidGlassComponents.LiquidGlassInput(
+                this, engine, "اسم المستخدم", "مثال: أحمد، والدتي...",
+                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_WORDS);
+        container.addView(nameInput);
+
+        AlertDialog dlg = themedDialogBuilder()
+            .setTitle("إضافة مستخدم جديد")
+            .setView(container)
+            .setNegativeButton("إلغاء", null)
+            .setPositiveButton("حفظ", (d, w) -> {
+                String n = nameInput.text();
+                if (n.isEmpty()) {
+                    toast("يرجى كتابة الاسم");
+                    return;
+                }
+                long id = db.addUser(n);
+                setActiveUser((int) id, n);
+            })
+            .create();
+        dlg.show();
+        styleDialog(dlg, false);
+    }
+
+    void confirmDeleteUser(UserItem u) {
+        AlertDialog dlg = themedDialogBuilder()
+            .setTitle("حذف المستخدم")
+            .setMessage("سيتم حذف «" + u.name + "» وجميع قياساته نهائيًا. هل تريد المتابعة؟")
+            .setNegativeButton("إلغاء", null)
+            .setPositiveButton("حذف", (d, w) -> {
+                db.deleteUser(u.id);
+                if (activeUserId == u.id) {
+                    activeUserId = -1;
+                    activeUserName = "";
+                    ensureActiveUserSelected();
+                }
+                renderCurrentScreen();
+            })
+            .create();
+        dlg.show();
+        styleDialog(dlg, false);
+    }
+
+    // ==================== GLASS DIALOG STYLING ====================
+
+    AlertDialog.Builder themedDialogBuilder() {
+        int res = darkGlass
+            ? android.R.style.Theme_Material_Dialog_Alert
+            : android.R.style.Theme_Material_Light_Dialog_Alert;
+        return new AlertDialog.Builder(this, res);
+    }
+
+    void styleDialog(AlertDialog dialog, boolean hasDangerNeutral) {
+        Window w = dialog.getWindow();
+        if (w != null) {
+            GradientDrawable bg = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                darkGlass
+                    ? new int[]{Color.argb(238, 12, 34, 44), Color.argb(228, 8, 24, 32)}
+                    : new int[]{Color.argb(246, 242, 250, 251), Color.argb(236, 226, 242, 246)});
+            bg.setCornerRadius(dp(24f));
+            bg.setStroke(dp(1.2f), darkGlass ? Color.argb(90, 255, 255, 255) : Color.argb(240, 255, 255, 255));
+            w.setBackgroundDrawable(bg);
+            if (Build.VERSION.SDK_INT >= 31 && !reducedEffects) {
+                try {
+                    Api31.applyDialogBlur(w, dp(24f));
+                } catch (Throwable ignored) {}
+            }
+            WindowManager.LayoutParams lp = w.getAttributes();
+            lp.width = (int) (getResources().getDisplayMetrics().widthPixels * 0.90f);
+            w.setAttributes(lp);
+        }
+        Button pos = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
+        Button neg = dialog.getButton(AlertDialog.BUTTON_NEGATIVE);
+        Button neu = dialog.getButton(AlertDialog.BUTTON_NEUTRAL);
+        if (pos != null) {
+            pos.setTextColor(engine.accent);
+            pos.setTypeface(null, Typeface.BOLD);
+            pos.setAllCaps(false);
+        }
+        if (neg != null) {
+            neg.setTextColor(engine.textMuted);
+            neg.setAllCaps(false);
+        }
+        if (neu != null) {
+            neu.setTextColor(hasDangerNeutral ? engine.dangerText : engine.accent);
+            neu.setAllCaps(false);
+        }
+    }
+
+    // ==================== CAMERA & OCR (PRESERVED) ====================
 
     void chooseMeasurementImage() {
         AlertDialog dlg = themedDialogBuilder()
             .setTitle("القياس الذكي بالكاميرا")
             .setItems(new String[]{
-                "📷  التقاط صورة الآن",
-                "🖼️  اختيار صورة من المعرض"
+                "التقاط صورة الآن",
+                "اختيار صورة من المعرض"
             }, (dialog, which) -> {
                 if (which == 0) launchCameraCapture();
                 else launchGalleryPicker();
@@ -1110,16 +1627,14 @@ public class MainActivity extends Activity {
             .setNegativeButton("إلغاء", null)
             .create();
         dlg.show();
-        styleDialog(dlg);
+        styleDialog(dlg, false);
     }
 
     void launchGalleryPicker() {
         try {
             Intent pick = new Intent(Intent.ACTION_GET_CONTENT);
             pick.setType("image/*");
-            startActivityForResult(
-                Intent.createChooser(pick, "اختر صورة جهاز الضغط"),
-                OCR_REQUEST);
+            startActivityForResult(Intent.createChooser(pick, "اختر صورة جهاز الضغط"), OCR_REQUEST);
         } catch (Exception e) {
             toast("تعذر فتح معرض الصور");
         }
@@ -1127,39 +1642,25 @@ public class MainActivity extends Activity {
 
     void launchCameraCapture() {
         if (Build.VERSION.SDK_INT <= 28 &&
-            checkSelfPermission("android.permission.WRITE_EXTERNAL_STORAGE")
-                != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(
-                new String[]{"android.permission.WRITE_EXTERNAL_STORAGE"},
-                CAMERA_PERMISSION_REQUEST);
+            checkSelfPermission("android.permission.WRITE_EXTERNAL_STORAGE") != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{"android.permission.WRITE_EXTERNAL_STORAGE"}, CAMERA_PERMISSION_REQUEST);
             return;
         }
-
         try {
             ContentValues values = new ContentValues();
-            values.put(MediaStore.Images.Media.DISPLAY_NAME,
-                "DaftarDaght_" + System.currentTimeMillis() + ".jpg");
+            values.put(MediaStore.Images.Media.DISPLAY_NAME, "DaftarDaght_" + System.currentTimeMillis() + ".jpg");
             values.put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg");
-
             if (Build.VERSION.SDK_INT >= 29) {
-                values.put(MediaStore.Images.Media.RELATIVE_PATH,
-                    "Pictures/DaftarDaght");
+                values.put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/DaftarDaght");
             }
-
-            cameraImageUri = getContentResolver().insert(
-                MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values);
-
+            cameraImageUri = getContentResolver().insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values);
             if (cameraImageUri == null) {
                 toast("تعذر تجهيز مكان حفظ الصورة");
                 return;
             }
-
             Intent camera = new Intent(MediaStore.ACTION_IMAGE_CAPTURE);
             camera.putExtra(MediaStore.EXTRA_OUTPUT, cameraImageUri);
-            camera.addFlags(
-                Intent.FLAG_GRANT_READ_URI_PERMISSION |
-                    Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
-
+            camera.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
             startActivityForResult(camera, OCR_REQUEST);
         } catch (Exception e) {
             cameraImageUri = null;
@@ -1168,12 +1669,10 @@ public class MainActivity extends Activity {
     }
 
     @Override
-    public void onRequestPermissionsResult(
-        int requestCode, String[] permissions, int[] grantResults) {
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
         if (requestCode == CAMERA_PERMISSION_REQUEST) {
-            if (grantResults.length > 0 &&
-                grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+            if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
                 launchCameraCapture();
             } else {
                 toast("يلزم السماح بحفظ الصورة لالتقاط صورة كاملة الدقة");
@@ -1187,13 +1686,10 @@ public class MainActivity extends Activity {
         try (InputStream in = getContentResolver().openInputStream(uri)) {
             if (in != null) BitmapFactory.decodeStream(in, null, bounds);
         }
-
         int sample = 1;
         int w = bounds.outWidth;
         int h = bounds.outHeight;
-        while (w / sample > maxDim || h / sample > maxDim) {
-            sample *= 2;
-        }
+        while (w / sample > maxDim || h / sample > maxDim) sample *= 2;
 
         BitmapFactory.Options opts = new BitmapFactory.Options();
         opts.inSampleSize = sample;
@@ -1211,47 +1707,34 @@ public class MainActivity extends Activity {
             cameraImageUri = null;
         }
 
-        if (requestCode == OCR_REQUEST && resultCode == RESULT_OK &&
-            (data != null || cameraImageUri != null)) {
+        if (requestCode == OCR_REQUEST && resultCode == RESULT_OK && (data != null || cameraImageUri != null)) {
             try {
                 Bitmap bitmap = null;
                 Uri imageUri = data == null ? null : data.getData();
-
-                if (imageUri == null && cameraImageUri != null) {
-                    imageUri = cameraImageUri;
-                }
-
-                if (imageUri != null) {
-                    bitmap = decodeScaledBitmap(imageUri, 2048);
-                }
-
+                if (imageUri == null && cameraImageUri != null) imageUri = cameraImageUri;
+                if (imageUri != null) bitmap = decodeScaledBitmap(imageUri, 2048);
                 if (bitmap == null && data != null && data.getExtras() != null) {
                     Object extra = data.getExtras().get("data");
                     if (extra instanceof Bitmap) bitmap = (Bitmap) extra;
                 }
-
                 cameraImageUri = null;
 
                 if (bitmap == null) {
                     toast("لم نتمكن من قراءة الصورة. حاول التقاطها من جديد.");
                     return;
                 }
-
                 if (textRecognizer == null) {
                     toast("ميزة قراءة الصور غير متاحة على هذا الجهاز حاليًا");
                     return;
                 }
-
                 toast("جارٍ قراءة الأرقام من الصورة...");
-
                 InputImage image = InputImage.fromBitmap(bitmap, 0);
                 textRecognizer.process(image)
                     .addOnSuccessListener(result -> {
                         int[] values = parseOcrValues(result);
                         showOcrReview(result.getText(), values[0], values[1], values[2]);
                     })
-                    .addOnFailureListener(e ->
-                        toast("تعذر التعرف على الأرقام. جرّب صورة أوضح."));
+                    .addOnFailureListener(e -> toast("تعذر التعرف على الأرقام. جرّب صورة أوضح."));
             } catch (Exception e) {
                 toast("حدث خطأ أثناء فتح الصورة");
             }
@@ -1285,28 +1768,19 @@ public class MainActivity extends Activity {
                 int y = bounds == null ? order * 1000 : (bounds.top + bounds.bottom) / 2;
 
                 int label = 0;
-                if (raw.matches("(?s).*\\bSYS\\b.*") || raw.contains("SYSTOLIC")) {
-                    label = 1;
-                } else if (raw.matches("(?s).*\\bDIA\\b.*") || raw.contains("DIASTOLIC")) {
-                    label = 2;
-                } else if (raw.matches("(?s).*\\bPUL\\b.*") || raw.contains("PULSE") || raw.matches("(?s).*\\bPR\\b.*")) {
-                    label = 3;
-                }
+                if (raw.matches("(?s).*\\bSYS\\b.*") || raw.contains("SYSTOLIC")) label = 1;
+                else if (raw.matches("(?s).*\\bDIA\\b.*") || raw.contains("DIASTOLIC")) label = 2;
+                else if (raw.matches("(?s).*\\bPUL\\b.*") || raw.contains("PULSE") || raw.matches("(?s).*\\bPR\\b.*")) label = 3;
 
                 Matcher matcher = numberPattern.matcher(raw);
                 while (matcher.find()) {
                     int value = parseInt(matcher.group());
-                    if (value >= 20 && value <= 280) {
-                        numbers.add(new int[]{y, order++, value, label});
-                    }
+                    if (value >= 20 && value <= 280) numbers.add(new int[]{y, order++, value, label});
                 }
             }
         }
 
-        Collections.sort(numbers, (a, b) -> {
-            if (a[0] != b[0]) return Integer.compare(a[0], b[0]);
-            return Integer.compare(a[1], b[1]);
-        });
+        Collections.sort(numbers, (a, b) -> a[0] != b[0] ? Integer.compare(a[0], b[0]) : Integer.compare(a[1], b[1]));
 
         for (int[] item : numbers) {
             int value = item[2];
@@ -1321,14 +1795,9 @@ public class MainActivity extends Activity {
             if (value == lastValue) continue;
             lastValue = value;
             if (item[3] != 0) continue;
-
-            if (sys == 0 && value >= 50 && value <= 280) {
-                sys = value;
-            } else if (dia == 0 && value >= 30 && value <= 180) {
-                dia = value;
-            } else if (pulse == 0 && value >= 20 && value <= 250) {
-                pulse = value;
-            }
+            if (sys == 0 && value >= 50 && value <= 280) sys = value;
+            else if (dia == 0 && value >= 30 && value <= 180) dia = value;
+            else if (pulse == 0 && value >= 20 && value <= 250) pulse = value;
         }
 
         if (sys < 50 || sys > 280) sys = 0;
@@ -1338,14 +1807,10 @@ public class MainActivity extends Activity {
     }
 
     int parseInt(String s) {
-        try {
-            return Integer.parseInt(s);
-        } catch (Exception e) {
-            return 0;
-        }
+        try { return Integer.parseInt(s); } catch (Exception e) { return 0; }
     }
 
-    String normalizeDigits(String s) {
+    static String normalizeDigits(String s) {
         return s.replace('٠', '0').replace('١', '1')
             .replace('٢', '2').replace('٣', '3')
             .replace('٤', '4').replace('٥', '5')
@@ -1360,47 +1825,43 @@ public class MainActivity extends Activity {
 
     void showOcrReview(String recognized, int sysValue, int diaValue, int pulseValue) {
         LinearLayout layout = column();
-        layout.setPadding(dp(18), dp(12), dp(18), dp(10));
-
+        layout.setPadding(dp(18f), dp(12f), dp(18f), dp(10f));
         layout.addView(muted("راجع الأرقام المستخرجة وعدّلها إن لزم قبل الحفظ.", 13f));
-        space(layout, 10);
+        space(layout, 10f);
 
-        EditText sys = edit("SYS", InputType.TYPE_CLASS_NUMBER);
-        EditText dia = edit("DIA", InputType.TYPE_CLASS_NUMBER);
-        EditText pulse = edit("النبض (اختياري)", InputType.TYPE_CLASS_NUMBER);
+        LiquidGlassComponents.LiquidGlassInput sys =
+            new LiquidGlassComponents.LiquidGlassInput(this, engine, "SYS – الانقباضي", "SYS", InputType.TYPE_CLASS_NUMBER);
+        LiquidGlassComponents.LiquidGlassInput dia =
+            new LiquidGlassComponents.LiquidGlassInput(this, engine, "DIA – الانبساطي", "DIA", InputType.TYPE_CLASS_NUMBER);
+        LiquidGlassComponents.LiquidGlassInput pulse =
+            new LiquidGlassComponents.LiquidGlassInput(this, engine, "PULSE – النبض", "اختياري", InputType.TYPE_CLASS_NUMBER);
 
         if (sysValue > 0) sys.setText(String.valueOf(sysValue));
         if (diaValue > 0) dia.setText(String.valueOf(diaValue));
         if (pulseValue > 0) pulse.setText(String.valueOf(pulseValue));
 
         LinearLayout pair = row();
-        pair.addView(labeledInput("SYS – الانقباضي", sys), weightedParams(1f));
-        hSpace(pair, 10);
-        pair.addView(labeledInput("DIA – الانبساطي", dia), weightedParams(1f));
+        pair.addView(sys, weighted(1f));
+        hSpace(pair, 10f);
+        pair.addView(dia, weighted(1f));
         layout.addView(pair);
-
-        space(layout, 10);
-        layout.addView(labeledInput("PULSE – النبض", pulse));
+        space(layout, 10f);
+        layout.addView(pulse);
 
         if (recognized == null || recognized.trim().isEmpty() || sysValue == 0 || diaValue == 0) {
-            space(layout, 8);
+            space(layout, 8f);
             TextView warn = muted("لم يتم التعرف على جميع القيم بثقة. أدخلها يدويًا بعد النظر إلى شاشة الجهاز.", 12.5f);
-            warn.setTextColor(theme.warningText);
+            warn.setTextColor(engine.warningText);
             layout.addView(warn);
         }
 
-        space(layout, 12);
+        space(layout, 10f);
         layout.addView(text("النص الذي قرأه التطبيق:", 12.5f, true));
-        space(layout, 4);
-
+        space(layout, 4f);
         TextView rawText = muted(
-            recognized == null || recognized.trim().isEmpty()
-                ? "لم يقرأ التطبيق أي نص من الصورة."
-                : recognized,
-            12f);
+            recognized == null || recognized.trim().isEmpty() ? "لم يقرأ التطبيق أي نص من الصورة." : recognized, 12f);
         rawText.setTextIsSelectable(true);
-        rawText.setBackground(theme.glassSubCard(12f));
-        rawText.setPadding(dp(12), dp(10), dp(12), dp(10));
+        rawText.setPadding(dp(10f), dp(8f), dp(10f), dp(8f));
         layout.addView(rawText);
 
         ScrollView sc = new ScrollView(this);
@@ -1412,22 +1873,19 @@ public class MainActivity extends Activity {
             .setNegativeButton("إلغاء", null)
             .setPositiveButton("تأكيد وحفظ", (dialog, which) -> {
                 try {
-                    String st = normalizeDigits(sys.getText().toString().trim());
-                    String dt = normalizeDigits(dia.getText().toString().trim());
-                    String pt = normalizeDigits(pulse.getText().toString().trim());
-
+                    String st = normalizeDigits(sys.text());
+                    String dt = normalizeDigits(dia.text());
+                    String pt = normalizeDigits(pulse.text());
                     if (st.isEmpty() || dt.isEmpty()) {
                         toast("أدخل الانقباضي والانبساطي");
                         return;
                     }
-
                     int s = Integer.parseInt(st);
                     int d = Integer.parseInt(dt);
                     if (!valid(s, d)) {
                         toast("القيم غير منطقية؛ راجع الأرقام على شاشة الجهاز");
                         return;
                     }
-
                     Integer p = null;
                     if (!pt.isEmpty()) {
                         p = Integer.parseInt(pt);
@@ -1436,38 +1894,39 @@ public class MainActivity extends Activity {
                             return;
                         }
                     }
-
-                    db.addMeasure(activeUserId, s, d, null, null, p,
-                        "وقت آخر", "تم إدخال القياس من صورة");
-
+                    db.addMeasure(activeUserId, s, d, null, null, p, "وقت آخر", "تم إدخال القياس من صورة");
                     toast("تم حفظ القياس المستخرج بنجاح");
-                    showProfile();
+                    navigateTo(TAB_HOME);
                 } catch (Exception e) {
                     toast("تحقق من الأرقام المدخلة");
                 }
             })
             .create();
         dlg.show();
-        styleDialog(dlg);
+        styleDialog(dlg, false);
     }
 
-    boolean valid(int s, int d) {
+    static boolean valid(int s, int d) {
         return s >= 50 && s <= 280 && d >= 30 && d <= 180 && s > d;
     }
 
-    void editMeasureDialog(
-        int id, int s1, int d1, Integer s2, Integer d2,
-        String pulseValue, String per, String noteValue) {
-
+    void editMeasureDialog(int id, int s1, int d1, Integer s2, Integer d2,
+                           String pulseValue, String per, String noteValue) {
         LinearLayout layout = column();
-        layout.setPadding(dp(18), dp(12), dp(18), dp(10));
+        layout.setPadding(dp(18f), dp(12f), dp(18f), dp(10f));
 
-        EditText e1 = edit("SYS", InputType.TYPE_CLASS_NUMBER);
-        EditText e2 = edit("DIA", InputType.TYPE_CLASS_NUMBER);
-        EditText e3 = edit("SYS اختياري", InputType.TYPE_CLASS_NUMBER);
-        EditText e4 = edit("DIA اختياري", InputType.TYPE_CLASS_NUMBER);
-        EditText ep = edit("النبض (اختياري)", InputType.TYPE_CLASS_NUMBER);
-        EditText en = edit("ملاحظات", InputType.TYPE_CLASS_TEXT);
+        LiquidGlassComponents.LiquidGlassInput e1 =
+            new LiquidGlassComponents.LiquidGlassInput(this, engine, "الانقباضي SYS", "SYS", InputType.TYPE_CLASS_NUMBER);
+        LiquidGlassComponents.LiquidGlassInput e2 =
+            new LiquidGlassComponents.LiquidGlassInput(this, engine, "الانبساطي DIA", "DIA", InputType.TYPE_CLASS_NUMBER);
+        LiquidGlassComponents.LiquidGlassInput e3 =
+            new LiquidGlassComponents.LiquidGlassInput(this, engine, "SYS اختياري", "—", InputType.TYPE_CLASS_NUMBER);
+        LiquidGlassComponents.LiquidGlassInput e4 =
+            new LiquidGlassComponents.LiquidGlassInput(this, engine, "DIA اختياري", "—", InputType.TYPE_CLASS_NUMBER);
+        LiquidGlassComponents.LiquidGlassInput ep =
+            new LiquidGlassComponents.LiquidGlassInput(this, engine, "النبض (اختياري)", "—", InputType.TYPE_CLASS_NUMBER);
+        LiquidGlassComponents.LiquidGlassInput en =
+            new LiquidGlassComponents.LiquidGlassInput(this, engine, "ملاحظات", "—", InputType.TYPE_CLASS_TEXT);
 
         e1.setText(String.valueOf(s1));
         e2.setText(String.valueOf(d1));
@@ -1477,59 +1936,36 @@ public class MainActivity extends Activity {
         en.setText(noteValue);
 
         layout.addView(text("القراءة الأولى", 14f, true));
-        space(layout, 4);
+        space(layout, 4f);
         LinearLayout r1 = row();
-        r1.addView(labeledInput("الانقباضي SYS", e1), weightedParams(1f));
-        hSpace(r1, 10);
-        r1.addView(labeledInput("الانبساطي DIA", e2), weightedParams(1f));
+        r1.addView(e1, weighted(1f));
+        hSpace(r1, 10f);
+        r1.addView(e2, weighted(1f));
         layout.addView(r1);
 
-        space(layout, 10);
+        space(layout, 10f);
         layout.addView(text("القراءة الثانية (اختيارية)", 14f, true));
-        space(layout, 4);
+        space(layout, 4f);
         LinearLayout r2 = row();
-        r2.addView(labeledInput("الانقباضي SYS", e3), weightedParams(1f));
-        hSpace(r2, 10);
-        r2.addView(labeledInput("الانبساطي DIA", e4), weightedParams(1f));
+        r2.addView(e3, weighted(1f));
+        hSpace(r2, 10f);
+        r2.addView(e4, weighted(1f));
         layout.addView(r2);
 
-        space(layout, 10);
-        layout.addView(labeledInput("النبض", ep));
-        space(layout, 8);
-        layout.addView(labeledInput("ملاحظات", en));
+        space(layout, 10f);
+        layout.addView(ep);
+        space(layout, 8f);
+        layout.addView(en);
 
-        space(layout, 10);
+        space(layout, 10f);
         layout.addView(text("فترة القياس", 13.5f, true));
-        space(layout, 6);
-
+        space(layout, 6f);
         final String[] periods = {"صباحًا", "مساءً", "وقت آخر"};
         int initSel = 0;
-        for (int i = 0; i < periods.length; i++) {
-            if (periods[i].equals(per)) initSel = i;
-        }
-        final int[] selectedPeriod = {initSel};
-        final Button[] periodBtns = new Button[periods.length];
-        LinearLayout periodRow = row();
-        for (int i = 0; i < periods.length; i++) {
-            final int idx = i;
-            Button chip = new Button(this);
-            chip.setText(periods[i]);
-            chip.setTextSize(12.5f);
-            chip.setTypeface(null, Typeface.BOLD);
-            chip.setAllCaps(false);
-            chip.setStateListAnimator(null);
-            chip.setMinHeight(dp(38));
-            chip.setPadding(dp(6), dp(5), dp(6), dp(5));
-            periodBtns[i] = chip;
-            chip.setOnClickListener(v -> {
-                selectedPeriod[0] = idx;
-                refreshPeriodChips(periodBtns, idx);
-            });
-            periodRow.addView(chip, weightedParams(1f));
-            if (i < periods.length - 1) hSpace(periodRow, 8);
-        }
-        refreshPeriodChips(periodBtns, initSel);
-        layout.addView(periodRow);
+        for (int i = 0; i < periods.length; i++) if (periods[i].equals(per)) initSel = i;
+        LiquidGlassComponents.LiquidGlassTabs periodTabs =
+            new LiquidGlassComponents.LiquidGlassTabs(this, engine, periods, initSel);
+        layout.addView(periodTabs, new LinearLayout.LayoutParams(-1, -2));
 
         ScrollView scroll = new ScrollView(this);
         scroll.addView(layout);
@@ -1540,13 +1976,11 @@ public class MainActivity extends Activity {
             .setNegativeButton("إلغاء", null)
             .setPositiveButton("حفظ التعديلات", (dialog, which) -> {
                 try {
-                    int a = Integer.parseInt(normalizeDigits(e1.getText().toString().trim()));
-                    int b = Integer.parseInt(normalizeDigits(e2.getText().toString().trim()));
-
-                    String ct = normalizeDigits(e3.getText().toString().trim());
-                    String dt = normalizeDigits(e4.getText().toString().trim());
+                    int a = Integer.parseInt(normalizeDigits(e1.text()));
+                    int b = Integer.parseInt(normalizeDigits(e2.text()));
+                    String ct = normalizeDigits(e3.text());
+                    String dt = normalizeDigits(e4.text());
                     Integer c = null, d = null;
-
                     if (!ct.isEmpty() || !dt.isEmpty()) {
                         if (ct.isEmpty() || dt.isEmpty()) {
                             toast("أكمل القراءة الثانية أو اتركها فارغة");
@@ -1555,14 +1989,12 @@ public class MainActivity extends Activity {
                         c = Integer.parseInt(ct);
                         d = Integer.parseInt(dt);
                     }
-
                     if (!valid(a, b) || (c != null && !valid(c, d))) {
                         toast("تحقق من قيم الضغط");
                         return;
                     }
-
                     Integer p = null;
-                    String pv = normalizeDigits(ep.getText().toString().trim());
+                    String pv = normalizeDigits(ep.text());
                     if (!pv.isEmpty()) {
                         p = Integer.parseInt(pv);
                         if (p < 20 || p > 250) {
@@ -1570,33 +2002,27 @@ public class MainActivity extends Activity {
                             return;
                         }
                     }
-
-                    db.updateMeasure(id, a, b, c, d, p,
-                        periods[selectedPeriod[0]],
-                        en.getText().toString().trim());
-
+                    db.updateMeasure(id, a, b, c, d, p, periods[periodTabs.getSelectedIndex()], en.text());
                     toast("تم تعديل القياس");
-                    showProfile();
+                    renderCurrentScreen();
                 } catch (Exception ex) {
                     toast("يرجى التأكد من صحة الأرقام");
                 }
             })
             .create();
         dlg.show();
-        styleDialog(dlg);
+        styleDialog(dlg, false);
     }
 
-    // ==================== PDF EXPORT ====================
+    // ==================== PDF EXPORT (PRESERVED LOGIC) ====================
 
-    void exportPdf() {
+    String buildPdfReportText() {
         Cursor c = db.getReadableDatabase().rawQuery(
             "SELECT created,sys1,dia1,sys2,dia2,pulse,period,note FROM readings WHERE user_id=? ORDER BY id DESC",
             new String[]{String.valueOf(activeUserId)});
-
         if (!c.moveToFirst()) {
             c.close();
-            toast("لا توجد قياسات لتصديرها");
-            return;
+            return "";
         }
 
         int count = 0;
@@ -1644,9 +2070,7 @@ public class MainActivity extends Activity {
                 report.append("النبض: غير مسجل\n");
             }
 
-            if (!note.isEmpty()) {
-                report.append("ملاحظات: ").append(note).append("\n");
-            }
+            if (!note.isEmpty()) report.append("ملاحظات: ").append(note).append("\n");
             report.append("----------------------------------------\n\n");
         } while (c.moveToNext());
 
@@ -1664,13 +2088,21 @@ public class MainActivity extends Activity {
         }
 
         report.append("\nهذا التقرير يعرض القياسات المسجلة في التطبيق ولا يُعد تشخيصًا طبيًا.");
-        pendingPdfText = report.toString();
+        return report.toString();
+    }
+
+    void exportPdf() {
+        String textReport = buildPdfReportText();
+        if (textReport.isEmpty()) {
+            toast("لا توجد قياسات لتصديرها");
+            return;
+        }
+        pendingPdfText = textReport;
 
         Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
         intent.addCategory(Intent.CATEGORY_OPENABLE);
         intent.setType("application/pdf");
         intent.putExtra(Intent.EXTRA_TITLE, "تقرير ضغط الدم - " + activeUserName + ".pdf");
-
         try {
             startActivityForResult(intent, PDF_REQUEST);
         } catch (Exception e) {
@@ -1680,7 +2112,6 @@ public class MainActivity extends Activity {
 
     void createPdf(Uri uri, String content) throws IOException {
         PdfDocument document = new PdfDocument();
-
         TextPaint paint = new TextPaint();
         paint.setColor(Color.BLACK);
         paint.setTextSize(12);
@@ -1720,7 +2151,6 @@ public class MainActivity extends Activity {
             footer.setAntiAlias(true);
             canvas.drawText("Daftar Daght AlDam - Page " + (i + 1) + " / " + pages,
                 margin, pageHeight - 18, footer);
-
             document.finishPage(page);
         }
 
@@ -1736,7 +2166,58 @@ public class MainActivity extends Activity {
         Toast.makeText(this, s, Toast.LENGTH_SHORT).show();
     }
 
-    // ==================== HELPERS & MODELS ====================
+    // ==================== DATA MODELS & QUERIES ====================
+
+    static final class UserItem {
+        final int id;
+        final String name;
+        final int count;
+
+        UserItem(int id, String name, int count) {
+            this.id = id;
+            this.name = name;
+            this.count = count;
+        }
+    }
+
+    ArrayList<UserItem> loadUsers() {
+        ArrayList<UserItem> list = new ArrayList<>();
+        Cursor cur = db.getReadableDatabase().rawQuery(
+            "SELECT u.id, u.name, (SELECT COUNT(*) FROM readings r WHERE r.user_id = u.id) AS cnt " +
+                "FROM users u ORDER BY u.name COLLATE NOCASE",
+            null);
+        if (cur.moveToFirst()) {
+            do {
+                list.add(new UserItem(cur.getInt(0), cur.getString(1), cur.getInt(2)));
+            } while (cur.moveToNext());
+        }
+        cur.close();
+        return list;
+    }
+
+    ArrayList<Reading> loadReadings(int userId) {
+        ArrayList<Reading> list = new ArrayList<>();
+        Cursor cur = db.getReadableDatabase().rawQuery(
+            "SELECT id,created,sys1,dia1,sys2,dia2,pulse,period,note FROM readings WHERE user_id=? ORDER BY id DESC",
+            new String[]{String.valueOf(userId)});
+        if (cur.moveToFirst()) {
+            do {
+                list.add(new Reading(
+                    cur.getInt(0),
+                    cur.getString(1),
+                    cur.getInt(2),
+                    cur.getInt(3),
+                    cur.isNull(4) ? null : cur.getInt(4),
+                    cur.isNull(5) ? null : cur.getInt(5),
+                    cur.isNull(6) ? null : cur.getInt(6),
+                    cur.isNull(7) ? "" : cur.getString(7),
+                    cur.isNull(8) ? "" : cur.getString(8)
+                ));
+            } while (cur.moveToNext());
+        }
+        cur.close();
+        return list;
+    }
 
     static final class Reading {
         final int id;
@@ -1770,12 +2251,12 @@ public class MainActivity extends Activity {
 
     class TextWatcherHelper {
         final EditText a, b, c, d;
-        final LinearLayout box;
+        final View box;
         final TextView result;
         final LinearLayout badgeSlot;
 
         TextWatcherHelper(EditText a, EditText b, EditText c, EditText d,
-                          LinearLayout box, TextView result, LinearLayout badgeSlot) {
+                          View box, TextView result, LinearLayout badgeSlot) {
             this.a = a;
             this.b = b;
             this.c = c;
@@ -1832,7 +2313,7 @@ public class MainActivity extends Activity {
 
                 result.setText(prefix + ltr(showSys + " / " + showDia + " mmHg"));
                 badgeSlot.removeAllViews();
-                badgeSlot.addView(statusPill(theme.classify(showSys, showDia)));
+                badgeSlot.addView(statusBadge(engine.classify(showSys, showDia)));
                 box.setVisibility(View.VISIBLE);
             } catch (Exception ex) {
                 box.setVisibility(View.GONE);
@@ -1840,7 +2321,7 @@ public class MainActivity extends Activity {
         }
     }
 
-    // ==================== DATABASE (unchanged schema) ====================
+    // ==================== DATABASE (UNCHANGED SCHEMA) ====================
 
     class DB extends SQLiteOpenHelper {
         DB(Context c) {
@@ -1854,10 +2335,10 @@ public class MainActivity extends Activity {
 
         public void onUpgrade(SQLiteDatabase d, int oldV, int newV) {}
 
-        void addUser(String name) {
+        long addUser(String name) {
             ContentValues v = new ContentValues();
             v.put("name", name);
-            getWritableDatabase().insert("users", null, v);
+            return getWritableDatabase().insert("users", null, v);
         }
 
         void deleteUser(int id) {

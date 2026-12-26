@@ -28,25 +28,41 @@ jobs:
         with:
           gradle-version: '8.7'
 
-      - name: Build APK
-        run: gradle assembleDebug
+      - name: Generate Release Signing Keystore
+        run: |
+          keytool -genkeypair -v -keystore /tmp/release-key.jks \
+            -storepass androidrelease -keypass androidrelease \
+            -alias daftaridaght -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=Daftar Daght AlDam, O=DaftarDaght, C=DZ"
 
-      - name: Upload APK
+      - name: Build Release APK
+        env:
+          RELEASE_STORE_FILE: /tmp/release-key.jks
+          RELEASE_STORE_PASSWORD: androidrelease
+          RELEASE_KEY_ALIAS: daftaridaght
+          RELEASE_KEY_PASSWORD: androidrelease
+        run: gradle assembleRelease
+
+      - name: Upload Release APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Daftar-Daght-APK
-          path: app/build/outputs/apk/debug/*.apk
+          name: Daftar-Daght-Release-APK
+          path: app/build/outputs/apk/release/*.apk
 
       - name: Publish Release APK
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          APK=$(ls app/build/outputs/apk/debug/*.apk | head -n 1)
+          APK=$(ls app/build/outputs/apk/release/*.apk | head -n 1)
           gh release create "$GITHUB_REF_NAME" "$APK" \
-            --title "دفتر ضغط الدم — الثيم الزجاجي ($GITHUB_REF_NAME)" \
-            --notes "إصدار تجريبي (Debug APK) يتضمن الثيم الزجاجي الجديد وتحسينات الواجهة:
-          - وضعان زجاجيان: الزجاج النهاري المشرق (افتراضي) والزجاج الليلي الداكن مع زر تبديل ☀️ / 🌙
-          - بطاقات زجاجية شفافة، أيقونة محدثة، بطاقة ملخص الحالة، ورسم بياني لاتجاه القياسات
-          - أزرار اختيار زجاجية للفترة، تصنيف استرشادي ملون، وتحسين عرض الأرقام في الواجهة العربية
-          - دعم كامل للشاشات الحديثة (WindowInsets لـ Android 15) وتحسين نوافذ الحوار وOCR"
+            --title "دفتر ضغط الدم — Liquid Glass UI ($GITHUB_REF_NAME)" \
+            --notes "إصدار Release مبني بواجهة Liquid Glass المستوحاة من مكتبة bilalgursen/liquid-glass:
+          - محرك Liquid Glass أصلي مع Blur حقيقي للخلفية، انكسار الحواف (Bezel Refraction)، زوايا Squircle، وفيزياء نوابض (Spring Physics)
+          - شريط تنقل عائم السفلي مع عدسة زجاجية منزلقة (الرئيسية، السجل، الإحصائيات، الإعدادات)
+          - الشاشة الرئيسية: آخر قراءة، الانقباضي/الانبساطي، النبض، والمؤشر البصري للحالة
+          - شاشة إضافة قياس جديدة مع حقول زجاجية وزر مسح ذكي ومؤقت معاينة للمتوسط
+          - سجل القراءات مع فلترة الفترات ونافذة تفاصيل وتعديل وحذف
+          - الإحصائيات والرسوم البيانية التفاعلية (أسبوع / شهر / الكل)
+          - شاشة معاينة وتصدير تقرير PDF باللغة العربية
+          - الإعدادات: الوضع الفاتح والداكن، التحكم بمؤثرات الانكسار، وإدارة المستخدمين"

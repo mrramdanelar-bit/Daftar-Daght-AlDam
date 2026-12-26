@@ -1,0 +1,2 @@
+-keep class dz.daftaridaght.** { *; }
+-dontwarn java.lang.invoke.**
