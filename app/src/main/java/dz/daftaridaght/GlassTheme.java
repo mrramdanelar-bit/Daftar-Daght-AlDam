@@ -317,7 +317,7 @@ final class GlassTheme {
             Color.rgb(217, 119, 6),
             Color.rgb(225, 29, 72)
         };
-        int hash = name == null ? 0 : Math.abs(name.hashCode());
+        int hash = name == null ? 0 : (name.hashCode() & 0x7fffffff);
         return palette[hash % palette.length];
     }
 
@@ -415,7 +415,8 @@ final class GlassTheme {
             float half = strokeWidth / 2f;
 
             rect.set(b.left + pad + half, b.top + half, b.right - pad - half, b.bottom - (shadow > 0 ? shadowInset : half));
-            float r = Math.min(radius, Math.min(rect.width(), rect.height()) / 2f);
+            if (rect.width() <= 0f || rect.height() <= 0f) return;
+            float r = Math.max(0f, Math.min(radius, Math.min(rect.width(), rect.height()) / 2f));
 
             // Soft layered drop shadow for floating glass depth
             if (shadow != 0 && shadowInset > 0) {
@@ -438,15 +439,21 @@ final class GlassTheme {
             // Top specular sheen strip simulating light refracting across curved glass
             if (sheen != 0) {
                 float sheenHeight = Math.min(rect.height() * 0.42f, r * 1.4f + 24f);
-                sheenPaint.setShader(new LinearGradient(
-                    rect.left, rect.top, rect.left, rect.top + sheenHeight,
-                    sheen, Color.argb(0, 255, 255, 255), Shader.TileMode.CLAMP));
-                clipPath.reset();
-                clipPath.addRoundRect(rect, r, r, Path.Direction.CW);
-                canvas.save();
-                canvas.clipPath(clipPath);
-                canvas.drawRect(rect.left, rect.top, rect.right, rect.top + sheenHeight, sheenPaint);
-                canvas.restore();
+                if (sheenHeight > 0.5f) {
+                    sheenPaint.setShader(new LinearGradient(
+                        rect.left, rect.top, rect.left, rect.top + sheenHeight,
+                        sheen, Color.argb(0, 255, 255, 255), Shader.TileMode.CLAMP));
+                    if (r > 0f) {
+                        clipPath.reset();
+                        clipPath.addRoundRect(rect, r, r, Path.Direction.CW);
+                        canvas.save();
+                        canvas.clipPath(clipPath);
+                        canvas.drawRect(rect.left, rect.top, rect.right, rect.top + sheenHeight, sheenPaint);
+                        canvas.restore();
+                    } else {
+                        canvas.drawRect(rect.left, rect.top, rect.right, rect.top + sheenHeight, sheenPaint);
+                    }
+                }
             }
 
             // Crisp specular rim border

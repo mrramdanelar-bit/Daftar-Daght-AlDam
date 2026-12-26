@@ -62,13 +62,52 @@ public class MainActivity extends Activity {
     @Override
     public void onCreate(Bundle b) {
         super.onCreate(b);
-        prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
-        darkGlass = prefs.getBoolean(KEY_DARK_GLASS, false);
-        theme = new GlassTheme(this, darkGlass);
-        db = new DB(this);
-        textRecognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS);
-        applySystemBars();
-        showUsers();
+        try {
+            prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+            darkGlass = prefs.getBoolean(KEY_DARK_GLASS, false);
+            theme = new GlassTheme(this, darkGlass);
+            db = new DB(this);
+            try {
+                textRecognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS);
+            } catch (Throwable ignored) {
+                textRecognizer = null;
+            }
+            showUsers();
+            applySystemBars();
+        } catch (Throwable t) {
+            showStartupError(t);
+        }
+    }
+
+    void showStartupError(Throwable t) {
+        ScrollView sv = new ScrollView(this);
+        LinearLayout l = new LinearLayout(this);
+        l.setOrientation(LinearLayout.VERTICAL);
+        l.setPadding(36, 96, 36, 64);
+        l.setBackgroundColor(Color.rgb(243, 247, 246));
+
+        TextView title = new TextView(this);
+        title.setText("تعذر فتح الواجهة — تفاصيل الخطأ:");
+        title.setTextSize(17f);
+        title.setTypeface(null, Typeface.BOLD);
+        title.setTextColor(Color.rgb(190, 18, 60));
+        l.addView(title);
+
+        StringBuilder sb = new StringBuilder();
+        sb.append(t.getClass().getName()).append(": ").append(t.getMessage()).append("\n\n");
+        for (StackTraceElement el : t.getStackTrace()) {
+            sb.append(el.toString()).append("\n");
+        }
+        TextView detail = new TextView(this);
+        detail.setText(sb.toString());
+        detail.setTextSize(11f);
+        detail.setTextColor(Color.BLACK);
+        detail.setTextIsSelectable(true);
+        detail.setPadding(0, 20, 0, 20);
+        l.addView(detail);
+
+        sv.addView(l);
+        setContentView(sv);
     }
 
     @Override
@@ -83,12 +122,33 @@ public class MainActivity extends Activity {
 
     @SuppressWarnings("deprecation")
     void applySystemBars() {
-        Window window = getWindow();
-        window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
-        window.setStatusBarColor(Color.TRANSPARENT);
-        window.setNavigationBarColor(Color.TRANSPARENT);
+        try {
+            Window window = getWindow();
+            if (window == null) return;
+            window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
+            window.setStatusBarColor(Color.TRANSPARENT);
+            window.setNavigationBarColor(Color.TRANSPARENT);
 
-        if (Build.VERSION.SDK_INT >= 30) {
+            if (Build.VERSION.SDK_INT >= 30) {
+                Api30.configureBars(window, darkGlass);
+            } else {
+                int flags = View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                    | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                    | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION;
+                if (!darkGlass) {
+                    flags |= View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+                    if (Build.VERSION.SDK_INT >= 26) {
+                        flags |= View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+                    }
+                }
+                View decor = window.getDecorView();
+                if (decor != null) decor.setSystemUiVisibility(flags);
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private static final class Api30 {
+        static void configureBars(Window window, boolean darkGlass) {
             window.setDecorFitsSystemWindows(false);
             WindowInsetsController ctrl = window.getInsetsController();
             if (ctrl != null) {
@@ -96,17 +156,19 @@ public class MainActivity extends Activity {
                     | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
                 ctrl.setSystemBarsAppearance(darkGlass ? 0 : mask, mask);
             }
-        } else {
-            int flags = View.SYSTEM_UI_FLAG_LAYOUT_STABLE
-                | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
-                | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION;
-            if (!darkGlass) {
-                flags |= View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
-                if (Build.VERSION.SDK_INT >= 26) {
-                    flags |= View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
-                }
-            }
-            window.getDecorView().setSystemUiVisibility(flags);
+        }
+
+        static int[] readSystemInsets(WindowInsets insets) {
+            android.graphics.Insets sys = insets.getInsets(
+                WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+            return new int[]{sys.left, sys.top, sys.right, sys.bottom};
+        }
+    }
+
+    private static final class Api31 {
+        static void applyDialogBlur(Window window, int radiusPx) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_BLUR_BEHIND);
+            window.setBackgroundBlurRadius(radiusPx);
         }
     }
 
@@ -306,20 +368,21 @@ public class MainActivity extends Activity {
 
         // Edge-to-edge WindowInsets support (essential for Android 15 / targetSdk 35)
         frame.setOnApplyWindowInsetsListener((v, insets) -> {
-            int top, bottom, left, right;
-            if (Build.VERSION.SDK_INT >= 30) {
-                android.graphics.Insets sys = insets.getInsets(
-                    WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
-                top = sys.top;
-                bottom = sys.bottom;
-                left = sys.left;
-                right = sys.right;
-            } else {
-                top = insets.getSystemWindowInsetTop();
-                bottom = insets.getSystemWindowInsetBottom();
-                left = insets.getSystemWindowInsetLeft();
-                right = insets.getSystemWindowInsetRight();
-            }
+            int top = 0, bottom = 0, left = 0, right = 0;
+            try {
+                if (Build.VERSION.SDK_INT >= 30) {
+                    int[] s = Api30.readSystemInsets(insets);
+                    left = s[0];
+                    top = s[1];
+                    right = s[2];
+                    bottom = s[3];
+                } else {
+                    top = insets.getSystemWindowInsetTop();
+                    bottom = insets.getSystemWindowInsetBottom();
+                    left = insets.getSystemWindowInsetLeft();
+                    right = insets.getSystemWindowInsetRight();
+                }
+            } catch (Throwable ignored) {}
             root.setPadding(dp(14) + left, dp(12) + top, dp(14) + right, dp(28) + bottom);
             return insets;
         });
@@ -381,8 +444,7 @@ public class MainActivity extends Activity {
             w.setBackgroundDrawable(theme.glassDialog(24f));
             if (Build.VERSION.SDK_INT >= 31) {
                 try {
-                    w.addFlags(WindowManager.LayoutParams.FLAG_BLUR_BEHIND);
-                    w.setBackgroundBlurRadius(dp(24));
+                    Api31.applyDialogBlur(w, dp(24));
                 } catch (Throwable ignored) {}
             }
             WindowManager.LayoutParams lp = w.getAttributes();
@@ -1172,6 +1234,11 @@ public class MainActivity extends Activity {
 
                 if (bitmap == null) {
                     toast("لم نتمكن من قراءة الصورة. حاول التقاطها من جديد.");
+                    return;
+                }
+
+                if (textRecognizer == null) {
+                    toast("ميزة قراءة الصور غير متاحة على هذا الجهاز حاليًا");
                     return;
                 }
 
