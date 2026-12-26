@@ -1,0 +1,11 @@
+<resources>
+    <style name="GlassAppTheme" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@color/glass_window_bg</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:colorAccent">@color/glass_accent</item>
+    </style>
+
+    <color name="glass_window_bg">#D8EEF1</color>
+    <color name="glass_accent">#0B7274</color>
+</resources>

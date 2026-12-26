@@ -1,0 +1,87 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Deep oceanic teal gradient backdrop -->
+    <path android:pathData="M0,0h108v108h-108z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="0"
+                android:startY="0"
+                android:endX="108"
+                android:endY="108"
+                android:type="linear">
+                <item android:offset="0.0" android:color="#0E9E9A"/>
+                <item android:offset="0.55" android:color="#0A6B7A"/>
+                <item android:offset="1.0" android:color="#083B4A"/>
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Soft ambient luminous orbs -->
+    <path
+        android:fillColor="#402DD4BF"
+        android:pathData="M24,22m-32,0a32,32 0,1 1,64 0a32,32 0,1 1,-64 0"/>
+    <path
+        android:fillColor="#3838BDF8"
+        android:pathData="M88,84m-30,0a30,30 0,1 1,60 0a30,30 0,1 1,-60 0"/>
+
+    <!-- Frosted glass outer card -->
+    <path android:pathData="M25,18h58a14,14 0,0 1,14 14v44a14,14 0,0 1,-14 14h-58a14,14 0,0 1,-14 -14v-44a14,14 0,0 1,14 -14z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="18"
+                android:startY="18"
+                android:endX="90"
+                android:endY="90"
+                android:type="linear">
+                <item android:offset="0.0" android:color="#73FFFFFF"/>
+                <item android:offset="1.0" android:color="#28FFFFFF"/>
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Specular rim stroke around glass card -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeWidth="1.8"
+        android:strokeColor="#CCFFFFFF"
+        android:pathData="M25,18h58a14,14 0,0 1,14 14v44a14,14 0,0 1,-14 14h-58a14,14 0,0 1,-14 -14v-44a14,14 0,0 1,14 -14z"/>
+
+    <!-- Inner glass highlight bar -->
+    <path
+        android:fillColor="#33FFFFFF"
+        android:pathData="M25,20h58a12,12 0,0 1,12 12v6c-28,-8 -54,-8 -82,0v-6a12,12 0,0 1,12 -12z"/>
+
+    <!-- Heart emblem -->
+    <path android:pathData="M54,75 C44,66 30,54 30,41 C30,28 45,24 54,37 C63,24 78,28 78,41 C78,54 64,66 54,75z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="30"
+                android:startY="28"
+                android:endX="78"
+                android:endY="75"
+                android:type="linear">
+                <item android:offset="0.0" android:color="#FF6B8A"/>
+                <item android:offset="1.0" android:color="#E11D48"/>
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Crisp ECG pulse wave across the heart -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeWidth="3.8"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M36,47 L44,47 L49,38 L54,57 L60,42 L64,47 L72,47"/>
+
+    <!-- Small glass reflection dot on heart -->
+    <path
+        android:fillColor="#66FFFFFF"
+        android:pathData="M42,36m-3.2,0a3.2,3.2 0,1 1,6.4 0a3.2,3.2 0,1 1,-6.4 0"/>
+</vector>
